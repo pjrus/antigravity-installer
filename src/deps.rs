@@ -27,8 +27,34 @@ pub struct MissingDep {
 #[derive(Clone, Debug)]
 pub struct DependencyReport {
     pub distro: DistroInfo,
+    pub glibc_version: Option<String>,
     pub missing: Vec<MissingDep>,
     pub install_command: Option<String>,
+}
+
+fn detect_glibc_version() -> Option<String> {
+    let out = Command::new("ldd").arg("--version").output().ok()?;
+    let first_line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if !first_line.to_lowercase().contains("glibc")
+        && !first_line.to_lowercase().contains("gnu libc")
+    {
+        return None;
+    }
+    first_line
+        .split_whitespace()
+        .last()
+        .map(|s| s.to_string())
+}
+
+fn glibc_meets_minimum(ver: &str, min_major: u32, min_minor: u32) -> bool {
+    let mut parts = ver.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    major > min_major || (major == min_major && minor >= min_minor)
 }
 
 pub fn detect_distro() -> DistroInfo {
@@ -176,6 +202,36 @@ const REQUIRED_DEPS: &[DepSpec] = &[
         opensuse: "libsecret-1-0",
     },
     DepSpec {
+        label: "D-Bus (libdbus-1)",
+        lib_or_cmd: "libdbus-1.so.3",
+        is_cmd: false,
+        reason: "Required for desktop notifications, tray, and IPC",
+        fedora: "dbus-libs",
+        debian: "libdbus-1-3",
+        arch: "dbus",
+        opensuse: "libdbus-1-3",
+    },
+    DepSpec {
+        label: "DRM (libdrm)",
+        lib_or_cmd: "libdrm.so.2",
+        is_cmd: false,
+        reason: "Required for Chromium/Electron hardware acceleration",
+        fedora: "libdrm",
+        debian: "libdrm2",
+        arch: "libdrm",
+        opensuse: "libdrm2",
+    },
+    DepSpec {
+        label: "xkbcommon (libxkbcommon)",
+        lib_or_cmd: "libxkbcommon.so.0",
+        is_cmd: false,
+        reason: "Required for Wayland/X11 keyboard input",
+        fedora: "libxkbcommon",
+        debian: "libxkbcommon0",
+        arch: "libxkbcommon",
+        opensuse: "libxkbcommon0",
+    },
+    DepSpec {
         label: "git",
         lib_or_cmd: "git",
         is_cmd: true,
@@ -189,8 +245,23 @@ const REQUIRED_DEPS: &[DepSpec] = &[
 
 pub fn check_dependencies() -> DependencyReport {
     let distro = detect_distro();
+    let glibc_version = detect_glibc_version();
     let ld_cache = load_ldconfig_cache();
     let mut missing = Vec::new();
+
+    match &glibc_version {
+        None => missing.push(MissingDep {
+            label: "GNU C Library (glibc >= 2.28)".to_string(),
+            package: "glibc".to_string(),
+            reason: "Required by ./antigravity (musl-only distros like Alpine need a glibc compatibility layer)".to_string(),
+        }),
+        Some(v) if !glibc_meets_minimum(v, 2, 28) => missing.push(MissingDep {
+            label: format!("GNU C Library (found glibc {v}, need >= 2.28)"),
+            package: "glibc".to_string(),
+            reason: "Required by ./antigravity binary".to_string(),
+        }),
+        _ => {}
+    }
 
     for spec in REQUIRED_DEPS {
         let present = if spec.is_cmd {
@@ -232,6 +303,7 @@ pub fn check_dependencies() -> DependencyReport {
 
     DependencyReport {
         distro,
+        glibc_version,
         missing,
         install_command,
     }

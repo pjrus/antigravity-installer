@@ -16,6 +16,30 @@ A pure-Rust (Edition 2024) GUI installer, updater, uninstaller, and KDE/Linux sy
   - Confirmation modal showing exact paths to remove while preserving your settings/auth in `~/.gemini`, with an optional checkbox to also remove the tray autostart & manager.
   - Optional one-click **Install `agy` CLI** button.
 
+## Runtime Requirements for `./antigravity`
+
+The default Linux `./antigravity` binary (Electron/Chromium-based) requires **glibc ≥ 2.28** (musl-only distros like Alpine require a glibc compatibility layer) plus the following native libraries and tools:
+
+| Dependency | Library / Binary | Why it's needed |
+| :--- | :--- | :--- |
+| **GNU C Library** | `glibc >= 2.28` | Core C runtime for `./antigravity` |
+| **NSS** | `libnss3.so` | Chromium TLS/certificate handling |
+| **GBM & DRM** | `libgbm.so.1`, `libdrm.so.2` | GPU / Wayland rendering |
+| **GTK 3** | `libgtk-3.so.0` | Electron file dialogs & desktop integration |
+| **xkbcommon** | `libxkbcommon.so.0` | Wayland / X11 keyboard input |
+| **D-Bus** | `libdbus-1.so.3` | Desktop notifications, tray & IPC |
+| **ALSA** | `libasound.so.2` | Chromium audio subsystem |
+| **libsecret** | `libsecret-1.so.0` | Secure login / credential storage |
+| **Git** | `git` | Workspace & `agy` CLI repository workflows |
+| **FUSE** *(AppImage only)* | `libfuse2` / `fuse` | Running `.AppImage` without `--appimage-extract-and-run` |
+
+You can check all of these automatically with `antigravity-manager --check-deps` (or in the GUI banner). If any are missing:
+
+- **Fedora:** `sudo dnf install -y nss mesa-libgbm libdrm gtk3 libxkbcommon dbus-libs alsa-lib libsecret git fuse`
+- **Ubuntu / Debian:** `sudo apt update && sudo apt install -y libnss3 libgbm1 libdrm2 libgtk-3-0 libxkbcommon0 libdbus-1-3 libasound2 libsecret-1-0 git libfuse2`
+- **Arch Linux:** `sudo pacman -S --needed nss mesa libdrm gtk3 libxkbcommon dbus alsa-lib libsecret git fuse2`
+- **openSUSE:** `sudo zypper install -y mozilla-nss libgbm1 libdrm2 libgtk-3-0 libxkbcommon0 libdbus-1-3 libasound2 libsecret-1-0 git fuse`
+
 ## Download (AppImage)
 Download `AntigravityManager-x86_64.AppImage` from [GitHub Releases](https://github.com/pjrus/antigravity-installer/releases), make it executable, and run it:
 
