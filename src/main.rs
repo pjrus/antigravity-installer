@@ -757,6 +757,13 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--check-deps") {
         let report = deps::check_dependencies();
         println!("Distro: {}", report.distro.pretty_name);
+        println!(
+            "glibc:  {}",
+            report
+                .glibc_version
+                .as_deref()
+                .unwrap_or("not detected (non-glibc / musl?)")
+        );
         if report.missing.is_empty() {
             println!("All required native dependencies are installed.");
         } else {
