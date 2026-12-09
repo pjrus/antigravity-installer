@@ -6,7 +6,7 @@ mod tray;
 use chrono::Local;
 use deps::DependencyReport;
 use eframe::egui;
-use installer::{CheckOutcome, InstallOutcome, ManagerRelease, Paths, ProgressEvent};
+use installer::{CheckOutcome, InstallOutcome, ManagerRelease, Paths, PidLockGuard, ProgressEvent};
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AppState {
@@ -39,10 +40,12 @@ const SOURCE_UPDATE_CMD: &str =
 
 struct ManagerApp {
     paths: Paths,
+    gui_lock: Option<PidLockGuard>,
     deps_report: DependencyReport,
     state: AppState,
     status_text: String,
     installed: bool,
+    app_running: bool,
     installed_version: Option<String>,
     manager_installed: bool,
     agy_installed: bool,
@@ -54,6 +57,8 @@ struct ManagerApp {
     tray_running: bool,
     pending_update_url: Option<String>,
     just_finished_install: bool,
+    close_after_cancel: bool,
+    last_status_poll: Instant,
     cancel_flag: Arc<AtomicBool>,
     manager_update: Option<ManagerRelease>,
     manager_update_rx: Option<Receiver<Option<ManagerRelease>>>,
@@ -73,10 +78,15 @@ struct ManagerApp {
 }
 
 impl ManagerApp {
-    fn new(initial_force: bool, initial_source: Option<String>) -> Self {
+    fn new(
+        gui_lock: PidLockGuard,
+        initial_force: bool,
+        initial_source: Option<String>,
+    ) -> Self {
         let paths = Paths::resolve();
         let deps_report = deps::check_dependencies();
         let installed = installer::is_installed(&paths);
+        let app_running = installer::is_antigravity_running(&paths.install_dir);
         let installed_version = installer::read_installed_version(&paths.install_dir);
         let manager_installed = installer::is_manager_installed(&paths);
         let agy_installed = installer::is_agy_cli_installed(&paths);
@@ -100,10 +110,12 @@ impl ManagerApp {
 
         Self {
             paths,
+            gui_lock: Some(gui_lock),
             deps_report,
             state: AppState::Idle,
             status_text,
             installed,
+            app_running,
             installed_version,
             manager_installed,
             agy_installed,
@@ -115,6 +127,8 @@ impl ManagerApp {
             tray_running,
             pending_update_url: None,
             just_finished_install: false,
+            close_after_cancel: false,
+            last_status_poll: Instant::now(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             manager_update: None,
             manager_update_rx: Some(mrx),
@@ -157,11 +171,41 @@ impl ManagerApp {
 
     fn refresh_status(&mut self) {
         self.installed = installer::is_installed(&self.paths);
+        self.app_running = installer::is_antigravity_running(&self.paths.install_dir);
         self.installed_version = installer::read_installed_version(&self.paths.install_dir);
         self.manager_installed = installer::is_manager_installed(&self.paths);
         self.agy_installed = installer::is_agy_cli_installed(&self.paths);
         self.autostart_enabled = installer::is_autostart_enabled(&self.paths);
         self.tray_running = installer::is_tray_running(&self.paths);
+    }
+
+    fn poll_live_process_status(&mut self) {
+        if self.last_status_poll.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_status_poll = Instant::now();
+        self.app_running = installer::is_antigravity_running(&self.paths.install_dir);
+        self.tray_running = installer::is_tray_running(&self.paths);
+        if self.state == AppState::AppRunning && !self.app_running {
+            self.state = AppState::Idle;
+            self.status_text = "Antigravity closed — ready to update".to_string();
+        }
+    }
+
+    fn request_safe_close(&mut self, ctx: &egui::Context) {
+        if self.state == AppState::Working {
+            if self.download_progress.is_some() {
+                self.cancel_flag.store(true, Ordering::SeqCst);
+                self.close_after_cancel = true;
+                self.status_text = "Cancelling download before closing...".to_string();
+            } else {
+                self.status_text =
+                    "Please wait — finishing installation safely before closing...".to_string();
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     fn start_check_only(&mut self, ctx: &egui::Context) {
@@ -455,6 +499,10 @@ impl ManagerApp {
                 InstallOutcome::Cancelled => {
                     self.state = AppState::Idle;
                     self.status_text = "Download cancelled".to_string();
+                    if self.close_after_cancel {
+                        self.close_after_cancel = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
                 InstallOutcome::Failed(err) => {
                     self.state = AppState::Error;
@@ -479,6 +527,8 @@ impl ManagerApp {
                         false,
                         false,
                     );
+                    // Release gui.pid BEFORE spawning the updated AppImage so it doesn't block itself
+                    self.gui_lock.take();
                     if Command::new(&exe_path).spawn().is_ok() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     } else {
@@ -495,6 +545,10 @@ impl ManagerApp {
                 Err(e) if e == "Cancelled" => {
                     self.state = AppState::Idle;
                     self.status_text = "Manager update cancelled".to_string();
+                    if self.close_after_cancel {
+                        self.close_after_cancel = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
                 Err(e) => {
                     self.state = AppState::Error;
@@ -580,6 +634,13 @@ impl eframe::App for ManagerApp {
         }
 
         self.poll_worker(&ctx);
+        self.poll_live_process_status();
+        ctx.request_repaint_after(Duration::from_secs(2));
+
+        // Intercept window X button if an operation is actively running
+        if ctx.input(|i| i.viewport().close_requested()) && self.state == AppState::Working {
+            self.request_safe_close(&ctx);
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(18.0))
@@ -688,6 +749,7 @@ impl eframe::App for ManagerApp {
                                         .fill(egui::Color32::from_rgb(22, 163, 74))
                                         .corner_radius(6.0);
                                         if ui.add(restart_btn).clicked() {
+                                            self.gui_lock.take();
                                             let _ = Command::new(new_exe).spawn();
                                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                         }
@@ -1127,7 +1189,9 @@ impl eframe::App for ManagerApp {
                     }
 
                     if self.installed {
-                        let launch_btn = if self.just_finished_install {
+                        let launch_btn = if self.app_running {
+                            egui::Button::new("Running ✓").corner_radius(6.0)
+                        } else if self.just_finished_install {
                             egui::Button::new(
                                 egui::RichText::new("Launch Antigravity")
                                     .strong()
@@ -1138,10 +1202,16 @@ impl eframe::App for ManagerApp {
                         } else {
                             egui::Button::new("Launch").corner_radius(6.0)
                         };
-                        if ui.add_enabled(!is_busy, launch_btn).clicked() {
+                        if ui
+                            .add_enabled(!is_busy && !self.app_running, launch_btn)
+                            .clicked()
+                        {
                             match installer::launch_antigravity(&self.paths) {
-                                Ok(()) => self.logs.push("Launched Antigravity.".to_string()),
-                                Err(e) => self.logs.push(format!("Error: {e}")),
+                                Ok(()) => {
+                                    self.app_running = true;
+                                    self.logs.push("Launched Antigravity.".to_string());
+                                }
+                                Err(e) => self.logs.push(format!("Note: {e}")),
                             }
                         }
 
@@ -1183,7 +1253,7 @@ impl eframe::App for ManagerApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(egui::Button::new("Close").corner_radius(6.0)).clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            self.request_safe_close(&ctx);
                         }
                     });
                 });
@@ -1428,6 +1498,17 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // Single-instance GUI lock (blocks opening a second GUI window)
+    let Some(gui_lock) = installer::acquire_gui_lock(&paths) else {
+        notify::send_notification(
+            "Antigravity Manager",
+            "Antigravity Manager is already open.",
+            false,
+            false,
+        );
+        return Ok(());
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([640.0, 460.0])
@@ -1438,6 +1519,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Antigravity Manager",
         options,
-        Box::new(move |_cc| Ok(Box::new(ManagerApp::new(force, source)))),
+        Box::new(move |_cc| Ok(Box::new(ManagerApp::new(gui_lock, force, source)))),
     )
 }

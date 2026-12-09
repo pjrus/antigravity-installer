@@ -23,6 +23,15 @@ impl AntigravityTray {
     }
 
     fn open_manager_window(&self) {
+        if installer::is_gui_running(&self.paths) {
+            send_notification(
+                "Antigravity Manager",
+                "Antigravity Manager is already open.",
+                false,
+                false,
+            );
+            return;
+        }
         let exe = installer::persistent_manager_exe(&self.paths);
         let _ = Command::new(exe).spawn();
     }
@@ -203,18 +212,27 @@ impl ksni::Tray for AntigravityTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Launch Antigravity".to_string(),
-                enabled: installer::is_installed(&self.paths),
+                label: if installer::is_antigravity_running(&self.paths.install_dir) {
+                    "Antigravity Running ✓".to_string()
+                } else {
+                    "Launch Antigravity".to_string()
+                },
+                enabled: installer::is_installed(&self.paths)
+                    && !installer::is_antigravity_running(&self.paths.install_dir),
                 activate: Box::new(|this: &mut Self| {
                     if let Err(e) = installer::launch_antigravity(&this.paths) {
-                        send_notification("Launch Failed", &e, true, false);
+                        send_notification("Antigravity", &e, false, false);
                     }
                 }),
                 ..Default::default()
             }
             .into(),
             StandardItem {
-                label: "Open Manager Window".to_string(),
+                label: if installer::is_gui_running(&self.paths) {
+                    "Manager Window Open ✓".to_string()
+                } else {
+                    "Open Manager Window".to_string()
+                },
                 activate: Box::new(|this: &mut Self| this.open_manager_window()),
                 ..Default::default()
             }

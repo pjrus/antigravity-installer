@@ -38,6 +38,8 @@ pub struct Paths {
     pub meta_file: PathBuf,
     pub state_file: PathBuf,
     pub tray_pid_file: PathBuf,
+    pub gui_pid_file: PathBuf,
+    pub op_lock_file: PathBuf,
 }
 
 impl Paths {
@@ -65,6 +67,8 @@ impl Paths {
             meta_file: install_dir.join(".install-meta"),
             state_file: home.join(".local/state/antigravity-updater/last-auto-check"),
             tray_pid_file: home.join(".local/state/antigravity-updater/tray.pid"),
+            gui_pid_file: home.join(".local/state/antigravity-updater/gui.pid"),
+            op_lock_file: home.join(".local/state/antigravity-updater/op.lock"),
             home,
             install_dir,
             bin_dir,
@@ -233,20 +237,97 @@ pub fn read_installed_version(install_dir: &Path) -> Option<String> {
     None
 }
 
-pub fn is_tray_running(paths: &Paths) -> bool {
-    let Ok(pid_str) = fs::read_to_string(&paths.tray_pid_file) else {
-        return false;
-    };
-    let pid = pid_str.trim();
-    if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
-        return false;
+/// RAII lockfile holding the current process PID. Removed automatically on Drop.
+pub struct PidLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for PidLockGuard {
+    fn drop(&mut self) {
+        if let Ok(content) = fs::read_to_string(&self.path) {
+            if content.trim() == std::process::id().to_string() {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
     }
-    let cmdline_path = PathBuf::from("/proc").join(pid).join("cmdline");
-    let Ok(bytes) = fs::read(cmdline_path) else {
-        return false;
-    };
-    let cmd = String::from_utf8_lossy(&bytes);
-    cmd.contains("--tray") && (cmd.contains("antigravity-manager") || cmd.contains("Antigravity"))
+}
+
+fn read_pid_cmdline(pid: &str) -> Option<String> {
+    if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let bytes = fs::read(PathBuf::from("/proc").join(pid).join("cmdline")).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn active_pid_matching(pid_file: &Path, predicate: impl Fn(&str) -> bool) -> Option<String> {
+    let pid_str = fs::read_to_string(pid_file).ok()?;
+    let pid = pid_str.trim().to_string();
+    if let Some(cmd) = read_pid_cmdline(&pid) {
+        if predicate(&cmd) {
+            return Some(pid);
+        }
+    }
+    // Stale lockfile from crashed/rebooted process — clean it up automatically
+    let _ = fs::remove_file(pid_file);
+    None
+}
+
+fn is_manager_cmdline(cmd: &str) -> bool {
+    let lower = cmd.to_lowercase();
+    lower.contains("antigravity")
+}
+
+pub fn is_tray_running(paths: &Paths) -> bool {
+    active_pid_matching(&paths.tray_pid_file, |cmd| {
+        is_manager_cmdline(cmd) && cmd.contains("--tray")
+    })
+    .is_some()
+}
+
+pub fn is_gui_running(paths: &Paths) -> bool {
+    active_pid_matching(&paths.gui_pid_file, |cmd| {
+        is_manager_cmdline(cmd) && !cmd.contains("--tray")
+    })
+    .is_some()
+}
+
+pub fn acquire_gui_lock(paths: &Paths) -> Option<PidLockGuard> {
+    if is_gui_running(paths) {
+        return None;
+    }
+    if let Some(parent) = paths.gui_pid_file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&paths.gui_pid_file, std::process::id().to_string());
+    Some(PidLockGuard {
+        path: paths.gui_pid_file.clone(),
+    })
+}
+
+pub fn acquire_op_lock(paths: &Paths) -> Result<PidLockGuard, String> {
+    if active_pid_matching(&paths.op_lock_file, is_manager_cmdline).is_some() {
+        return Err("Another Antigravity Manager operation is already in progress.".to_string());
+    }
+    if let Some(parent) = paths.op_lock_file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&paths.op_lock_file, std::process::id().to_string())
+        .map_err(|e| format!("Failed to acquire operation lock: {e}"))?;
+    Ok(PidLockGuard {
+        path: paths.op_lock_file.clone(),
+    })
+}
+
+pub fn stop_tray_by_pid(paths: &Paths) -> bool {
+    if let Some(pid) = active_pid_matching(&paths.tray_pid_file, |cmd| {
+        is_manager_cmdline(cmd) && cmd.contains("--tray")
+    }) {
+        let _ = Command::new("kill").arg(&pid).output();
+        let _ = fs::remove_file(&paths.tray_pid_file);
+        return true;
+    }
+    false
 }
 
 #[derive(Clone, Debug)]
@@ -303,6 +384,8 @@ pub fn self_update_appimage<F>(
 where
     F: FnMut(ProgressEvent),
 {
+    let _op_lock = acquire_op_lock(paths)?;
+
     let appimage_str = env::var("APPIMAGE")
         .ok()
         .filter(|v| !v.is_empty())
@@ -365,11 +448,7 @@ where
     }
 
     // Restart background tray daemon if requested and running (skip when called from inside tray itself)
-    if restart_other_tray && is_tray_running(paths) {
-        let _ = Command::new("pkill")
-            .args(["-f", "antigravity-manager.*--tray"])
-            .output();
-        let _ = fs::remove_file(&paths.tray_pid_file);
+    if restart_other_tray && stop_tray_by_pid(paths) {
         let _ = Command::new(&appimage_path).arg("--tray").spawn();
         on_event(ProgressEvent::Log(
             "Restarted background tray daemon with updated AppImage.".into(),
@@ -898,6 +977,14 @@ pub fn install_or_update<F>(
 where
     F: FnMut(ProgressEvent),
 {
+    let _op_lock = match acquire_op_lock(paths) {
+        Ok(lock) => lock,
+        Err(e) => {
+            on_event(ProgressEvent::Log(format!("Error: {e}")));
+            return InstallOutcome::Failed(e);
+        }
+    };
+
     let was_installed = is_installed(paths);
 
     if !force && is_antigravity_running(&paths.install_dir) {
@@ -1186,6 +1273,9 @@ fn write_desktop_entry(paths: &Paths, binary_path: &Path) -> Result<(), String> 
 }
 
 pub fn launch_antigravity(paths: &Paths) -> Result<(), String> {
+    if is_antigravity_running(&paths.install_dir) {
+        return Err("Antigravity is already running.".to_string());
+    }
     let bin = find_binary(&paths.install_dir)
         .ok_or_else(|| "Antigravity is not installed in ~/Antigravity.".to_string())?;
     let mut cmd = Command::new(bin);
@@ -1265,6 +1355,8 @@ pub fn uninstall_antigravity<F>(
 where
     F: FnMut(ProgressEvent),
 {
+    let _op_lock = acquire_op_lock(paths)?;
+
     if is_antigravity_running(&paths.install_dir) {
         return Err(format!(
             "Antigravity is currently running from {}. Close it first before uninstalling.",
@@ -1305,9 +1397,7 @@ where
     if remove_manager {
         cleanup_legacy_systemd(paths);
         let _ = set_autostart(paths, false);
-        let _ = Command::new("pkill")
-            .args(["-f", "antigravity-manager --tray"])
-            .output();
+        stop_tray_by_pid(paths);
         let legacy_appimage = paths.bin_dir.join("antigravity-manager.AppImage");
         for f in [
             &paths.update_symlink,
