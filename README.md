@@ -48,13 +48,19 @@ You need **Rust 1.85+** (for Rust Edition 2024), `cargo`, and a C linker (`gcc`)
   sudo zypper install -y rust cargo gcc
   ```
 
-### 2. Option A — One-command install with Cargo
+### 2. Option A — One-command bootstrap script
+```bash
+curl -fsSL https://raw.githubusercontent.com/pjrus/antigravity-installer/main/install-from-source.sh | bash
+```
+Or from a cloned repo: `./install-from-source.sh`.
+
+### 3. Option B — One-command install with Cargo
 ```bash
 cargo install --git https://github.com/pjrus/antigravity-installer
 antigravity-manager
 ```
 
-### 3. Option B — Clone and compile locally
+### 4. Option C — Clone and compile manually
 ```bash
 git clone https://github.com/pjrus/antigravity-installer.git
 cd antigravity-installer
