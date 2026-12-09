@@ -586,6 +586,7 @@ pub fn find_binary(dir: &Path) -> Option<PathBuf> {
 
 fn find_icon(dir: &Path) -> Option<PathBuf> {
     for rel in [
+        "resources/app.asar.unpacked/icon.ico",
         "resources/app/assets/icon.png",
         "resources/app/resources/linux/antigravity.png",
         "resources/app/resources/linux/code.png",
@@ -601,6 +602,48 @@ fn find_icon(dir: &Path) -> Option<PathBuf> {
     let mut best: Option<(u8, u64, PathBuf)> = None;
     collect_icon_candidates(dir, 0, &mut best);
     best.map(|(_, _, p)| p)
+}
+
+/// Extracts the largest embedded PNG frame from a Windows .ico file (pure Rust, zero extra deps).
+fn extract_png_from_ico(bytes: &[u8]) -> Option<&[u8]> {
+    const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 6 || bytes[0..4] != [0, 0, 1, 0] {
+        return None;
+    }
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let mut best: Option<(usize, &[u8])> = None;
+
+    for i in 0..count {
+        let entry_off = 6 + i * 16;
+        if entry_off + 16 > bytes.len() {
+            break;
+        }
+        let w = match bytes[entry_off] {
+            0 => 256usize,
+            n => n as usize,
+        };
+        let size = u32::from_le_bytes([
+            bytes[entry_off + 8],
+            bytes[entry_off + 9],
+            bytes[entry_off + 10],
+            bytes[entry_off + 11],
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            bytes[entry_off + 12],
+            bytes[entry_off + 13],
+            bytes[entry_off + 14],
+            bytes[entry_off + 15],
+        ]) as usize;
+
+        if offset + size <= bytes.len() && bytes[offset..offset + size].starts_with(PNG_MAGIC) {
+            let slice = &bytes[offset..offset + size];
+            if best.is_none_or(|(bw, _)| w > bw) {
+                best = Some((w, slice));
+            }
+        }
+    }
+
+    best.map(|(_, slice)| slice)
 }
 
 fn collect_icon_candidates(dir: &Path, depth: usize, best: &mut Option<(u8, u64, PathBuf)>) {
@@ -653,6 +696,21 @@ fn install_app_icon(paths: &Paths) {
     let _ = fs::remove_file(&paths.app_icon_svg);
 
     match source {
+        Some(ref p) if p.extension().and_then(|e| e.to_str()) == Some("ico") => {
+            if let Ok(ico_bytes) = fs::read(p) {
+                if let Some(png_bytes) = extract_png_from_ico(&ico_bytes) {
+                    if let Some(parent) = paths.app_icon_png.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(&paths.app_icon_png, png_bytes);
+                } else {
+                    if let Some(parent) = paths.app_icon_svg.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(&paths.app_icon_svg, ANTIGRAVITY_FALLBACK_ICON_SVG);
+                }
+            }
+        }
         Some(ref p) if p.extension().and_then(|e| e.to_str()) == Some("svg") => {
             if let Some(parent) = paths.app_icon_svg.parent() {
                 let _ = fs::create_dir_all(parent);
