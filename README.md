@@ -26,10 +26,56 @@ chmod +x AntigravityManager-x86_64.AppImage
 
 When launched as an AppImage, it automatically copies itself to `~/.local/bin/antigravity-manager.AppImage` (with `antigravity-manager` and `antigravity-update` symlinks) so autostart, tray, and desktop actions keep working even if you delete the downloaded file.
 
-## Build from Source
+## Build & Install from Source
+
+### 1. Prerequisites
+You need **Rust 1.85+** (for Rust Edition 2024), `cargo`, and a C linker (`gcc`). Because HTTP (`rustls`), D-Bus (`zbus`), and tray (`ksni`) are pure Rust, you do **not** need `openssl-devel` or `dbus-devel`.
+
+- **Fedora:**
+  ```bash
+  sudo dnf install -y rust cargo gcc
+  ```
+- **Ubuntu / Debian:**
+  ```bash
+  sudo apt update && sudo apt install -y cargo gcc libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+  ```
+- **Arch Linux:**
+  ```bash
+  sudo pacman -S --needed rust gcc
+  ```
+- **openSUSE:**
+  ```bash
+  sudo zypper install -y rust cargo gcc
+  ```
+
+### 2. Option A — One-command install with Cargo
+```bash
+cargo install --git https://github.com/pjrus/antigravity-installer
+antigravity-manager
+```
+
+### 3. Option B — Clone and compile locally
+```bash
+git clone https://github.com/pjrus/antigravity-installer.git
+cd antigravity-installer
+cargo build --release
+./target/release/antigravity-manager
+```
+
+On first launch, `antigravity-manager` automatically self-installs to `~/.local/bin/antigravity-manager` and creates the `~/.local/bin/antigravity-update` symlink, so you can delete the build folder afterward if you like.
+
+### 4. Make sure `~/.local/bin` is on your `PATH`
+Fedora includes `~/.local/bin` in `PATH` by default. If `antigravity-manager` is not found in your terminal, add it to `~/.bashrc` (or `~/.zshrc`):
 
 ```bash
-cargo run --release
+echo 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+```
+
+To enable the background tray icon and daily 12:00 AM auto-updater from the terminal (or toggle **Autostart Tray** inside the GUI):
+```bash
+antigravity-manager --enable-tray
+antigravity-manager --tray &
 ```
 
 ## CLI Usage
