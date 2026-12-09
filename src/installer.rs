@@ -403,7 +403,18 @@ pub fn is_running_as_appimage() -> bool {
     env::var("APPIMAGE").map(|v| !v.is_empty()).unwrap_or(false)
 }
 
+/// True when an external AppImage integrator (e.g. Gear Lever, AppImageLauncher)
+/// already integrated this AppImage and created its own .desktop entry.
+pub fn is_externally_integrated() -> bool {
+    env::var("DESKTOPINTEGRATION")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false)
+}
+
 pub fn is_manager_installed(paths: &Paths) -> bool {
+    if is_externally_integrated() {
+        return true;
+    }
     if is_running_as_appimage() {
         paths.manager_appimage.is_file() && paths.manager_bin.is_file()
     } else {
@@ -517,6 +528,9 @@ pub fn self_install_binary(paths: &Paths) -> Result<(), String> {
 }
 
 fn write_manager_desktop_entry(paths: &Paths) -> Result<(), String> {
+    if is_externally_integrated() {
+        return Ok(());
+    }
     if let Some(parent) = paths.manager_icon_file.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -533,7 +547,7 @@ fn write_manager_desktop_entry(paths: &Paths) -> Result<(), String> {
         "[Desktop Entry]\n\
          Name=Antigravity Manager\n\
          Comment=Install, update, and manage Google Antigravity\n\
-         Exec={}\n\
+         Exec=\"{}\"\n\
          Icon=antigravity-manager\n\
          Terminal=false\n\
          Type=Application\n\
@@ -586,7 +600,7 @@ pub fn set_autostart(paths: &Paths, enable: bool) -> Result<(), String> {
             "[Desktop Entry]\n\
              Name=Antigravity Manager Tray\n\
              Comment=Background system tray and scheduled auto-updater for Antigravity\n\
-             Exec={} --tray\n\
+             Exec=\"{}\" --tray\n\
              Icon=system-software-update\n\
              Terminal=false\n\
              Type=Application\n\
@@ -1136,7 +1150,7 @@ fn write_desktop_entry(paths: &Paths, binary_path: &Path) -> Result<(), String> 
         "[Desktop Entry]\n\
          Name=Antigravity\n\
          Comment=Google Antigravity\n\
-         Exec={}{sandbox_flag}{wayland_flag} %U\n\
+         Exec=\"{}\"{sandbox_flag}{wayland_flag} %U\n\
          Icon=antigravity\n\
          Terminal=false\n\
          Type=Application\n\
@@ -1147,7 +1161,7 @@ fn write_desktop_entry(paths: &Paths, binary_path: &Path) -> Result<(), String> 
          \n\
          [Desktop Action Update]\n\
          Name=Update Antigravity\n\
-         Exec={}\n",
+         Exec=\"{}\"\n",
         binary_path.display(),
         persistent_manager_exe(paths).display()
     );
