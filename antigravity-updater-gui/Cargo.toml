@@ -1,7 +1,7 @@
 [package]
 name = "antigravity-updater-gui"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "Graphical and system-tray updater for Google Antigravity on Linux"
 
 [dependencies]
