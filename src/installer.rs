@@ -15,6 +15,7 @@ use tar::Archive;
 const DOWNLOAD_PAGE: &str = "https://antigravity.google/download";
 const AGY_CLI_INSTALL_URL: &str = "https://antigravity.google/cli/install.sh";
 const MANAGER_ICON_SVG: &str = include_str!("../packaging/antigravity-manager.svg");
+const ANTIGRAVITY_FALLBACK_ICON_SVG: &str = include_str!("../packaging/antigravity.svg");
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -28,6 +29,8 @@ pub struct Paths {
     pub update_symlink: PathBuf,
     pub app_symlink: PathBuf,
     pub desktop_file: PathBuf,
+    pub app_icon_png: PathBuf,
+    pub app_icon_svg: PathBuf,
     pub manager_desktop_file: PathBuf,
     pub manager_icon_file: PathBuf,
     pub autostart_file: PathBuf,
@@ -52,6 +55,8 @@ impl Paths {
             update_symlink: bin_dir.join("antigravity-update"),
             app_symlink: bin_dir.join("antigravity"),
             desktop_file: app_dir.join("antigravity.desktop"),
+            app_icon_png: home.join(".local/share/icons/hicolor/256x256/apps/antigravity.png"),
+            app_icon_svg: home.join(".local/share/icons/hicolor/scalable/apps/antigravity.svg"),
             manager_desktop_file: app_dir.join("antigravity-manager.desktop"),
             manager_icon_file: home
                 .join(".local/share/icons/hicolor/scalable/apps/antigravity-manager.svg"),
@@ -582,6 +587,7 @@ pub fn find_binary(dir: &Path) -> Option<PathBuf> {
 fn find_icon(dir: &Path) -> Option<PathBuf> {
     for rel in [
         "resources/app/assets/icon.png",
+        "resources/app/resources/linux/antigravity.png",
         "resources/app/resources/linux/code.png",
         "resources/app/out/media/code-icon.svg",
     ] {
@@ -590,7 +596,95 @@ fn find_icon(dir: &Path) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    None
+
+    // Recursive fallback search up to depth 5 (preferring *antigravity*/*.png or .svg, largest size)
+    let mut best: Option<(u8, u64, PathBuf)> = None;
+    collect_icon_candidates(dir, 0, &mut best);
+    best.map(|(_, _, p)| p)
+}
+
+fn collect_icon_candidates(dir: &Path, depth: usize, best: &mut Option<(u8, u64, PathBuf)>) {
+    if depth > 5 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if path.is_dir() {
+            if name == "node_modules" || name == "locales" || name == ".git" {
+                continue;
+            }
+            collect_icon_candidates(&path, depth + 1, best);
+            continue;
+        }
+        let is_png = name.ends_with(".png");
+        let is_svg = name.ends_with(".svg");
+        if !is_png && !is_svg {
+            continue;
+        }
+
+        let priority = if name.contains("antigravity") {
+            3
+        } else if name.contains("logo") || name == "icon.png" || name == "icon.svg" {
+            2
+        } else if name.contains("icon") {
+            1
+        } else {
+            continue;
+        };
+
+        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let replace = match best {
+            None => true,
+            Some((bp, bs, _)) => priority > *bp || (priority == *bp && size > *bs),
+        };
+        if replace {
+            *best = Some((priority, size, path));
+        }
+    }
+}
+
+fn install_app_icon(paths: &Paths) {
+    let source = find_icon(&paths.install_dir);
+    let _ = fs::remove_file(&paths.app_icon_png);
+    let _ = fs::remove_file(&paths.app_icon_svg);
+
+    match source {
+        Some(ref p) if p.extension().and_then(|e| e.to_str()) == Some("svg") => {
+            if let Some(parent) = paths.app_icon_svg.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(p, &paths.app_icon_svg);
+        }
+        Some(ref p) => {
+            if let Some(parent) = paths.app_icon_png.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(p, &paths.app_icon_png);
+        }
+        None => {
+            if let Some(parent) = paths.app_icon_svg.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&paths.app_icon_svg, ANTIGRAVITY_FALLBACK_ICON_SVG);
+        }
+    }
+
+    let hicolor = paths.home.join(".local/share/icons/hicolor");
+    if crate::deps::command_exists("gtk-update-icon-cache") {
+        let _ = Command::new("gtk-update-icon-cache")
+            .args(["-f", "-t"])
+            .arg(&hicolor)
+            .output();
+    }
+    if crate::deps::command_exists("kbuildsycoca6") {
+        let _ = Command::new("kbuildsycoca6").output();
+    } else if crate::deps::command_exists("kbuildsycoca5") {
+        let _ = Command::new("kbuildsycoca5").output();
+    }
 }
 
 fn build_http_client() -> Result<Client, String> {
@@ -929,9 +1023,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
 fn write_desktop_entry(paths: &Paths, binary_path: &Path) -> Result<(), String> {
     fs::create_dir_all(&paths.app_dir)
         .map_err(|e| format!("Failed to create applications dir: {e}"))?;
-    let icon_line = find_icon(&paths.install_dir)
-        .map(|p| format!("Icon={}\n", p.display()))
-        .unwrap_or_default();
+    install_app_icon(paths);
+
     let sandbox_flag = if read_no_sandbox(paths) {
         " --no-sandbox"
     } else {
@@ -948,7 +1041,7 @@ fn write_desktop_entry(paths: &Paths, binary_path: &Path) -> Result<(), String> 
          Name=Antigravity\n\
          Comment=Google Antigravity\n\
          Exec={}{sandbox_flag}{wayland_flag} %U\n\
-         {icon_line}\
+         Icon=antigravity\n\
          Terminal=false\n\
          Type=Application\n\
          Categories=Development;IDE;\n\
@@ -1080,7 +1173,12 @@ where
         )));
     }
 
-    for f in [&paths.app_symlink, &paths.desktop_file] {
+    for f in [
+        &paths.app_symlink,
+        &paths.desktop_file,
+        &paths.app_icon_png,
+        &paths.app_icon_svg,
+    ] {
         if f.exists() || f.symlink_metadata().is_ok() {
             fs::remove_file(f)
                 .map_err(|e| format!("Failed to remove {}: {e}", f.display()))?;
