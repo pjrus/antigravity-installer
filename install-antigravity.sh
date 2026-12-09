@@ -240,6 +240,11 @@ ICON_PATH="$(find_icon "$INSTALL_DIR")"
   echo "Type=Application"
   echo "Categories=Development;IDE;"
   echo "StartupWMClass=Antigravity"
+  echo "Actions=Update;"
+  echo ""
+  echo "[Desktop Action Update]"
+  echo "Name=Update Antigravity"
+  echo "Exec=bash -c '\"$UPDATER_PATH\" && command -v notify-send >/dev/null 2>&1 && notify-send \"Antigravity\" \"Antigravity is up to date.\" || (command -v notify-send >/dev/null 2>&1 && notify-send -u critical \"Antigravity Update Failed\" \"Run antigravity-update in a terminal for details.\")'"
 } > "$DESKTOP_FILE"
 
 if command -v update-desktop-database >/dev/null 2>&1; then

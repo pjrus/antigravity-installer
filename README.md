@@ -27,3 +27,19 @@ Use `--force` to reinstall even if you are already on the latest build, or pass 
 antigravity-update --force
 antigravity-update ~/Downloads/Antigravity.tar.gz
 ```
+
+## Auto-Update at 12:00 AM (systemd user timer)
+
+Enable the daily midnight auto-update scheduler:
+
+```bash
+./setup-scheduler.sh
+```
+
+Manage the scheduler:
+
+```bash
+./setup-scheduler.sh --status   # Check timer status and logs
+./setup-scheduler.sh --disable  # Stop and remove the timer
+```
+
