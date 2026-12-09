@@ -51,7 +51,7 @@ impl Paths {
         let autostart_dir = home.join(".config/autostart");
         Self {
             manager_bin: bin_dir.join("antigravity-manager"),
-            manager_appimage: bin_dir.join("antigravity-manager.AppImage"),
+            manager_appimage: home.join("Applications/AntigravityManager.AppImage"),
             update_symlink: bin_dir.join("antigravity-update"),
             app_symlink: bin_dir.join("antigravity"),
             desktop_file: app_dir.join("antigravity.desktop"),
@@ -344,13 +344,13 @@ where
         appimage_path.display()
     )));
 
-    // Keep integrated copy in ~/.local/bin/antigravity-manager.AppImage in sync if present
+    // Keep integrated copy in ~/Applications/AntigravityManager.AppImage in sync if present
     if paths.manager_appimage.is_file() {
         let integrated = fs::canonicalize(&paths.manager_appimage)
             .unwrap_or_else(|_| paths.manager_appimage.clone());
         if integrated != appimage_path {
-            let tmp_int = paths.bin_dir.join(format!(
-                ".antigravity-manager-int-{}.AppImage",
+            let tmp_int = paths.manager_appimage.with_file_name(format!(
+                ".AntigravityManager-int-{}.AppImage",
                 std::process::id()
             ));
             if fs::copy(&appimage_path, &tmp_int).is_ok() {
@@ -405,20 +405,29 @@ pub fn is_running_as_appimage() -> bool {
 
 pub fn is_manager_installed(paths: &Paths) -> bool {
     if is_running_as_appimage() {
-        paths.manager_appimage.is_file() && paths.manager_bin.symlink_metadata().is_ok()
+        paths.manager_appimage.is_file() && paths.manager_bin.is_file()
     } else {
         paths.manager_bin.is_file()
     }
 }
 
 pub fn persistent_manager_exe(paths: &Paths) -> PathBuf {
-    if paths.manager_bin.exists() || paths.manager_bin.symlink_metadata().is_ok() {
-        return paths.manager_bin.clone();
-    }
     if let Ok(appimage) = env::var("APPIMAGE") {
         if !appimage.is_empty() {
+            let current = fs::canonicalize(&appimage).unwrap_or_else(|_| PathBuf::from(&appimage));
+            if paths.manager_appimage.is_file() {
+                if let Ok(integrated) = fs::canonicalize(&paths.manager_appimage) {
+                    if integrated == current {
+                        return paths.manager_appimage.clone();
+                    }
+                }
+            }
+            // Running a portable AppImage: always prefer it over any old ~/.local/bin binary
             return PathBuf::from(appimage);
         }
+    }
+    if paths.manager_bin.exists() || paths.manager_bin.symlink_metadata().is_ok() {
+        return paths.manager_bin.clone();
     }
     env::current_exe().unwrap_or_else(|_| paths.manager_bin.clone())
 }
@@ -429,9 +438,15 @@ pub fn self_install_binary(paths: &Paths) -> Result<(), String> {
     if let Ok(appimage) = env::var("APPIMAGE") {
         if !appimage.is_empty() {
             let src = fs::canonicalize(&appimage).unwrap_or_else(|_| PathBuf::from(&appimage));
+            if let Some(parent) = paths.manager_appimage.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create ~/Applications failed: {e}"))?;
+            }
             let dst_canon = fs::canonicalize(&paths.manager_appimage).ok();
             if dst_canon.as_ref() != Some(&src) {
-                let tmp = paths.bin_dir.join(".antigravity-manager.AppImage.tmp");
+                let tmp = paths
+                    .manager_appimage
+                    .with_file_name(".AntigravityManager.AppImage.tmp");
                 fs::copy(&src, &tmp).map_err(|e| format!("copy AppImage failed: {e}"))?;
                 let mut perms = fs::metadata(&tmp)
                     .map_err(|e| format!("metadata failed: {e}"))?
@@ -441,11 +456,28 @@ pub fn self_install_binary(paths: &Paths) -> Result<(), String> {
                 fs::rename(&tmp, &paths.manager_appimage)
                     .map_err(|e| format!("rename AppImage failed: {e}"))?;
             }
+
+            // Clean up any legacy AppImage previously stored inside ~/.local/bin
+            let legacy_appimage = paths.bin_dir.join("antigravity-manager.AppImage");
+            let _ = fs::remove_file(&legacy_appimage);
+
+            // Write a tiny shell wrapper in ~/.local/bin/antigravity-manager (no binary clutter)
             let _ = fs::remove_file(&paths.manager_bin);
-            symlink(&paths.manager_appimage, &paths.manager_bin)
-                .map_err(|e| format!("symlink manager_bin failed: {e}"))?;
+            let wrapper = format!(
+                "#!/bin/sh\nexec \"{}\" \"$@\"\n",
+                paths.manager_appimage.display()
+            );
+            fs::write(&paths.manager_bin, wrapper)
+                .map_err(|e| format!("write launcher wrapper failed: {e}"))?;
+            let mut wperms = fs::metadata(&paths.manager_bin)
+                .map_err(|e| format!("metadata failed: {e}"))?
+                .permissions();
+            wperms.set_mode(0o755);
+            fs::set_permissions(&paths.manager_bin, wperms)
+                .map_err(|e| format!("chmod wrapper failed: {e}"))?;
+
             let _ = fs::remove_file(&paths.update_symlink);
-            let _ = symlink(&paths.manager_appimage, &paths.update_symlink);
+            let _ = symlink(&paths.manager_bin, &paths.update_symlink);
             let _ = write_manager_desktop_entry(paths);
             if is_autostart_enabled(paths) {
                 let _ = set_autostart(paths, true);
@@ -492,6 +524,11 @@ fn write_manager_desktop_entry(paths: &Paths) -> Result<(), String> {
 
     fs::create_dir_all(&paths.app_dir)
         .map_err(|e| format!("Failed to create applications dir: {e}"))?;
+    let exec_path = if paths.manager_appimage.is_file() {
+        &paths.manager_appimage
+    } else {
+        &paths.manager_bin
+    };
     let content = format!(
         "[Desktop Entry]\n\
          Name=Antigravity Manager\n\
@@ -502,7 +539,7 @@ fn write_manager_desktop_entry(paths: &Paths) -> Result<(), String> {
          Type=Application\n\
          Categories=Development;Utility;\n\
          StartupWMClass=antigravity-manager\n",
-        paths.manager_bin.display()
+        exec_path.display()
     );
     fs::write(&paths.manager_desktop_file, content)
         .map_err(|e| format!("Failed to write manager desktop entry: {e}"))?;
@@ -1257,10 +1294,12 @@ where
         let _ = Command::new("pkill")
             .args(["-f", "antigravity-manager --tray"])
             .output();
+        let legacy_appimage = paths.bin_dir.join("antigravity-manager.AppImage");
         for f in [
             &paths.update_symlink,
             &paths.manager_bin,
             &paths.manager_appimage,
+            &legacy_appimage,
             &paths.manager_desktop_file,
             &paths.manager_icon_file,
             &paths.schedule_config_file,

@@ -48,7 +48,7 @@ chmod +x AntigravityManager-x86_64.AppImage
 ./AntigravityManager-x86_64.AppImage
 ```
 
-The AppImage runs portably by default without copying itself. If you want to integrate it into `~/.local/bin` (with `antigravity-manager` / `antigravity-update` symlinks and an app menu entry), click **Integrate AppImage** in the GUI or run:
+The AppImage runs portably by default without copying itself. If you want to integrate it, clicking **Integrate AppImage** in the GUI (or running `--install-manager`) copies it to `~/Applications/AntigravityManager.AppImage`, creates a lightweight `~/.local/bin/antigravity-manager` launcher script (+ `antigravity-update` symlink), and adds an app menu entry:
 
 ```bash
 ./AntigravityManager-x86_64.AppImage --install-manager
