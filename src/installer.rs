@@ -244,7 +244,14 @@ pub fn is_tray_running(paths: &Paths) -> bool {
     cmd.contains("--tray") && (cmd.contains("antigravity-manager") || cmd.contains("Antigravity"))
 }
 
-pub fn check_latest_manager_release() -> Option<(String, String)> {
+#[derive(Clone, Debug)]
+pub struct ManagerRelease {
+    pub tag: String,
+    pub release_url: String,
+    pub appimage_url: Option<String>,
+}
+
+pub fn check_latest_manager_release() -> Option<ManagerRelease> {
     let client = Client::builder()
         .timeout(Duration::from_secs(6))
         .connect_timeout(Duration::from_secs(4))
@@ -263,11 +270,107 @@ pub fn check_latest_manager_release() -> Option<(String, String)> {
     let current = env!("CARGO_PKG_VERSION");
 
     if parse_semver(&latest) > parse_semver(current) {
-        let url = format!("https://github.com/pjrus/antigravity-installer/releases/tag/v{latest}");
-        Some((format!("v{latest}"), url))
+        let release_url =
+            format!("https://github.com/pjrus/antigravity-installer/releases/tag/v{latest}");
+        let asset_re =
+            Regex::new(r#""browser_download_url"\s*:\s*"(https://[^"]+\.AppImage)""#).ok();
+        let appimage_url = asset_re
+            .and_then(|r| r.captures(&body))
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string());
+        Some(ManagerRelease {
+            tag: format!("v{latest}"),
+            release_url,
+            appimage_url,
+        })
     } else {
         None
     }
+}
+
+pub fn self_update_appimage<F>(
+    paths: &Paths,
+    download_url: &str,
+    cancel: Option<&AtomicBool>,
+    mut on_event: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(ProgressEvent),
+{
+    let appimage_str = env::var("APPIMAGE")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "Not running from an AppImage.".to_string())?;
+    let appimage_path = fs::canonicalize(&appimage_str).unwrap_or_else(|_| PathBuf::from(appimage_str));
+    let parent = appimage_path
+        .parent()
+        .ok_or_else(|| "Invalid AppImage path.".to_string())?;
+
+    let tmp_path = parent.join(format!(".antigravity-manager-update-{}.AppImage", std::process::id()));
+    let client = build_http_client()?;
+
+    on_event(ProgressEvent::Status("Downloading Antigravity Manager AppImage...".into()));
+    on_event(ProgressEvent::Log(format!("Downloading: {download_url}")));
+
+    match download_file(&client, download_url, &tmp_path, cancel, &mut on_event) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err("Cancelled".into());
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    }
+
+    let mut perms = fs::metadata(&tmp_path)
+        .map_err(|e| format!("Failed to read downloaded AppImage metadata: {e}"))?
+        .permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&tmp_path, perms)
+        .map_err(|e| format!("Failed to chmod downloaded AppImage: {e}"))?;
+
+    fs::rename(&tmp_path, &appimage_path)
+        .map_err(|e| format!("Failed to replace {}: {e}", appimage_path.display()))?;
+    on_event(ProgressEvent::Log(format!(
+        "Updated AppImage at {}",
+        appimage_path.display()
+    )));
+
+    // Keep integrated copy in ~/.local/bin/antigravity-manager.AppImage in sync if present
+    if paths.manager_appimage.is_file() {
+        let integrated = fs::canonicalize(&paths.manager_appimage)
+            .unwrap_or_else(|_| paths.manager_appimage.clone());
+        if integrated != appimage_path {
+            let tmp_int = paths.bin_dir.join(format!(
+                ".antigravity-manager-int-{}.AppImage",
+                std::process::id()
+            ));
+            if fs::copy(&appimage_path, &tmp_int).is_ok() {
+                if let Ok(meta) = fs::metadata(&tmp_int) {
+                    let mut p = meta.permissions();
+                    p.set_mode(0o755);
+                    let _ = fs::set_permissions(&tmp_int, p);
+                }
+                let _ = fs::rename(&tmp_int, &paths.manager_appimage);
+            }
+        }
+    }
+
+    // Restart background tray daemon if it was running
+    if is_tray_running(paths) {
+        let _ = Command::new("pkill")
+            .args(["-f", "antigravity-manager.*--tray"])
+            .output();
+        let _ = fs::remove_file(&paths.tray_pid_file);
+        let _ = Command::new(&appimage_path).arg("--tray").spawn();
+        on_event(ProgressEvent::Log(
+            "Restarted background tray daemon with updated AppImage.".into(),
+        ));
+    }
+
+    Ok(appimage_path)
 }
 
 fn parse_semver(v: &str) -> (u32, u32, u32) {

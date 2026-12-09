@@ -6,8 +6,9 @@ mod tray;
 use chrono::Local;
 use deps::DependencyReport;
 use eframe::egui;
-use installer::{CheckOutcome, InstallOutcome, Paths, ProgressEvent};
+use installer::{CheckOutcome, InstallOutcome, ManagerRelease, Paths, ProgressEvent};
 use std::env;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,9 +29,13 @@ enum WorkerMsg {
     Event(ProgressEvent),
     CheckDone(CheckOutcome),
     InstallDone(InstallOutcome),
+    ManagerUpdateDone(Result<PathBuf, String>),
     AgyDone(Result<(), String>),
     UninstallDone(Result<bool, String>),
 }
+
+const SOURCE_UPDATE_CMD: &str =
+    "curl -fsSL https://raw.githubusercontent.com/pjrus/antigravity-installer/main/install-from-source.sh | bash";
 
 struct ManagerApp {
     paths: Paths,
@@ -50,8 +55,9 @@ struct ManagerApp {
     pending_update_url: Option<String>,
     just_finished_install: bool,
     cancel_flag: Arc<AtomicBool>,
-    manager_update: Option<(String, String)>,
-    manager_update_rx: Option<Receiver<Option<(String, String)>>>,
+    manager_update: Option<ManagerRelease>,
+    manager_update_rx: Option<Receiver<Option<ManagerRelease>>>,
+    updated_manager_exe: Option<PathBuf>,
     manual_source: String,
     last_checked: String,
     download_progress: Option<(u64, Option<u64>)>,
@@ -112,6 +118,7 @@ impl ManagerApp {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             manager_update: None,
             manager_update_rx: Some(mrx),
+            updated_manager_exe: None,
             manual_source: String::new(),
             last_checked: "Not checked yet".to_string(),
             download_progress: None,
@@ -218,6 +225,37 @@ impl ManagerApp {
         });
     }
 
+    fn start_manager_self_update(&mut self, ctx: &egui::Context, url: String) {
+        if self.state == AppState::Working {
+            return;
+        }
+        self.state = AppState::Working;
+        self.download_progress = None;
+        self.extracting = false;
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        self.status_text = "Updating Antigravity Manager AppImage...".to_string();
+
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let paths = self.paths.clone();
+        let cancel_clone = Arc::clone(&self.cancel_flag);
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let res = installer::self_update_appimage(
+                &paths,
+                &url,
+                Some(&cancel_clone),
+                |ev| {
+                    let _ = tx.send(WorkerMsg::Event(ev));
+                    ctx_clone.request_repaint();
+                },
+            );
+            let _ = tx.send(WorkerMsg::ManagerUpdateDone(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
     fn start_agy_install(&mut self, ctx: &egui::Context) {
         if self.state == AppState::Working {
             return;
@@ -276,6 +314,7 @@ impl ManagerApp {
 
         let mut done_check = None;
         let mut done_install = None;
+        let mut done_mgr_update = None;
         let mut done_agy = None;
         let mut done_uninstall = None;
 
@@ -303,6 +342,7 @@ impl ManagerApp {
                     }
                     WorkerMsg::CheckDone(c) => done_check = Some(c),
                     WorkerMsg::InstallDone(o) => done_install = Some(o),
+                    WorkerMsg::ManagerUpdateDone(r) => done_mgr_update = Some(r),
                     WorkerMsg::AgyDone(r) => done_agy = Some(r),
                     WorkerMsg::UninstallDone(r) => done_uninstall = Some(r),
                 }
@@ -381,6 +421,37 @@ impl ManagerApp {
                     self.state = AppState::Error;
                     self.status_text = format!("Failed: {err}");
                     notify::send_notification("Antigravity Error", &err, true, false);
+                }
+            }
+        }
+
+        if let Some(res) = done_mgr_update {
+            self.rx = None;
+            self.download_progress = None;
+            self.extracting = false;
+            match res {
+                Ok(exe_path) => {
+                    self.state = AppState::UpToDate;
+                    self.updated_manager_exe = Some(exe_path);
+                    self.manager_update = None;
+                    self.status_text =
+                        "Antigravity Manager updated! Click Restart Manager to launch it."
+                            .to_string();
+                    notify::send_notification(
+                        "Antigravity Manager Updated",
+                        "Restart Antigravity Manager to use the new version.",
+                        false,
+                        false,
+                    );
+                }
+                Err(e) if e == "Cancelled" => {
+                    self.state = AppState::Idle;
+                    self.status_text = "Manager update cancelled".to_string();
+                }
+                Err(e) => {
+                    self.state = AppState::Error;
+                    self.status_text = format!("Manager update failed: {e}");
+                    self.logs.push(format!("Error: {e}"));
                 }
             }
         }
@@ -540,8 +611,49 @@ impl eframe::App for ManagerApp {
 
                 ui.add_space(10.0);
 
-                // New Antigravity Manager release notice (non-intrusive link only)
-                if let Some((ref tag, ref url)) = self.manager_update {
+                // Manager updated banner (Restart CTA)
+                if let Some(ref new_exe) = self.updated_manager_exe.clone() {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(20, 56, 40))
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgb(34, 197, 94),
+                        ))
+                        .corner_radius(8.0)
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Antigravity Manager updated!")
+                                        .strong()
+                                        .size(12.5)
+                                        .color(egui::Color32::from_rgb(134, 239, 172)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let restart_btn = egui::Button::new(
+                                            egui::RichText::new("Restart Manager")
+                                                .strong()
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(22, 163, 74))
+                                        .corner_radius(6.0);
+                                        if ui.add(restart_btn).clicked() {
+                                            let _ = Command::new(new_exe).spawn();
+                                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
+                // New Antigravity Manager release banner (AppImage in-app update vs compiled copy command)
+                if let Some(rel) = self.manager_update.clone() {
+                    let is_appimage = installer::is_running_as_appimage();
+                    let is_busy = self.state == AppState::Working;
                     egui::Frame::new()
                         .fill(egui::Color32::from_rgb(26, 36, 68))
                         .stroke(egui::Stroke::new(
@@ -552,17 +664,46 @@ impl eframe::App for ManagerApp {
                         .inner_margin(8.0)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                let msg = if is_appimage {
+                                    format!("New Antigravity Manager {} is available", rel.tag)
+                                } else {
+                                    format!(
+                                        "New Antigravity Manager {} available (compiled build)",
+                                        rel.tag
+                                    )
+                                };
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "New Antigravity Manager {tag} is available"
-                                    ))
-                                    .size(12.0)
-                                    .color(egui::Color32::from_rgb(190, 212, 255)),
+                                    egui::RichText::new(msg)
+                                        .size(12.0)
+                                        .color(egui::Color32::from_rgb(190, 212, 255)),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        ui.hyperlink_to("Open Releases ↗", url);
+                                        ui.hyperlink_to("Releases ↗", &rel.release_url);
+                                        if is_appimage {
+                                            if let Some(ref asset_url) = rel.appimage_url {
+                                                let upd_btn = egui::Button::new(
+                                                    egui::RichText::new("Update Manager").strong(),
+                                                )
+                                                .fill(egui::Color32::from_rgb(66, 108, 245))
+                                                .corner_radius(5.0);
+                                                if ui.add_enabled(!is_busy, upd_btn).clicked() {
+                                                    self.start_manager_self_update(
+                                                        &ctx,
+                                                        asset_url.clone(),
+                                                    );
+                                                }
+                                            }
+                                        } else if ui
+                                            .small_button("Copy Update Command")
+                                            .clicked()
+                                        {
+                                            ctx.copy_text(SOURCE_UPDATE_CMD.to_string());
+                                            self.logs.push(format!(
+                                                "Copied source update command: {SOURCE_UPDATE_CMD}"
+                                            ));
+                                        }
                                     },
                                 );
                             });
