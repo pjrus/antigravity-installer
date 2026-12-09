@@ -484,14 +484,33 @@ pub fn is_running_as_appimage() -> bool {
 
 /// True when an external AppImage integrator (e.g. Gear Lever, AppImageLauncher)
 /// already integrated this AppImage and created its own .desktop entry.
-pub fn is_externally_integrated() -> bool {
-    env::var("DESKTOPINTEGRATION")
+pub fn is_externally_integrated(paths: &Paths) -> bool {
+    if env::var("DESKTOPINTEGRATION")
         .map(|v| !v.is_empty() && v != "0")
         .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Ok(entries) = fs::read_dir(&paths.app_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p == paths.manager_desktop_file || p.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(&p) {
+                if content.contains("X-AppImage-Name=Antigravity Manager")
+                    || (content.contains("Name=Antigravity Manager") && content.to_lowercase().contains(".appimage"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn is_manager_installed(paths: &Paths) -> bool {
-    if is_externally_integrated() {
+    if is_externally_integrated(paths) {
         return true;
     }
     if is_running_as_appimage() {
@@ -607,7 +626,7 @@ pub fn self_install_binary(paths: &Paths) -> Result<(), String> {
 }
 
 fn write_manager_desktop_entry(paths: &Paths) -> Result<(), String> {
-    if is_externally_integrated() {
+    if is_externally_integrated(paths) {
         return Ok(());
     }
     if let Some(parent) = paths.manager_icon_file.parent() {
