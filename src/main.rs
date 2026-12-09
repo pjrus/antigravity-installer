@@ -1,0 +1,853 @@
+mod deps;
+mod installer;
+mod notify;
+mod tray;
+
+use chrono::Local;
+use deps::DependencyReport;
+use eframe::egui;
+use installer::{InstallOutcome, Paths, ProgressEvent};
+use std::env;
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppState {
+    Idle,
+    Working,
+    UpToDate,
+    AppRunning,
+    Error,
+}
+
+enum WorkerMsg {
+    Event(ProgressEvent),
+    InstallDone(InstallOutcome),
+    AgyDone(Result<(), String>),
+    UninstallDone(Result<bool, String>),
+}
+
+struct ManagerApp {
+    paths: Paths,
+    deps_report: DependencyReport,
+    state: AppState,
+    status_text: String,
+    installed: bool,
+    installed_version: Option<String>,
+    agy_installed: bool,
+    autostart_enabled: bool,
+    last_checked: String,
+    download_progress: Option<(u64, Option<u64>)>,
+    extracting: bool,
+    logs: Vec<String>,
+    rx: Option<Receiver<WorkerMsg>>,
+    show_uninstall_modal: bool,
+    uninstall_remove_manager: bool,
+    styled: bool,
+    auto_started: bool,
+    initial_force: bool,
+    initial_source: Option<String>,
+}
+
+impl ManagerApp {
+    fn new(initial_force: bool, initial_source: Option<String>) -> Self {
+        let paths = Paths::resolve();
+        let _ = installer::self_install_binary(&paths);
+        let deps_report = deps::check_dependencies();
+        let installed = installer::is_installed(&paths);
+        let installed_version = installer::read_installed_version(&paths.install_dir);
+        let agy_installed = installer::is_agy_cli_installed(&paths);
+        let autostart_enabled = installer::is_autostart_enabled(&paths);
+
+        let status_text = if installed {
+            "Ready to check for updates".to_string()
+        } else {
+            "Antigravity is not installed yet — click Install Antigravity".to_string()
+        };
+
+        Self {
+            paths,
+            deps_report,
+            state: AppState::Idle,
+            status_text,
+            installed,
+            installed_version,
+            agy_installed,
+            autostart_enabled,
+            last_checked: "Not checked yet".to_string(),
+            download_progress: None,
+            extracting: false,
+            logs: Vec::new(),
+            rx: None,
+            show_uninstall_modal: false,
+            uninstall_remove_manager: false,
+            styled: false,
+            auto_started: false,
+            initial_force,
+            initial_source,
+        }
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        if self.styled {
+            return;
+        }
+        self.styled = true;
+
+        let mut visuals = egui::Visuals::dark();
+        visuals.window_fill = egui::Color32::from_rgb(16, 18, 26);
+        visuals.panel_fill = egui::Color32::from_rgb(16, 18, 26);
+        visuals.extreme_bg_color = egui::Color32::from_rgb(11, 13, 19);
+        visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(24, 27, 38);
+        visuals.widgets.noninteractive.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 49, 66));
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(34, 38, 54);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(46, 52, 74);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(60, 68, 96);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(79, 124, 255);
+        visuals.window_corner_radius = egui::CornerRadius::same(10);
+        ctx.set_visuals(visuals);
+    }
+
+    fn refresh_status(&mut self) {
+        self.installed = installer::is_installed(&self.paths);
+        self.installed_version = installer::read_installed_version(&self.paths.install_dir);
+        self.agy_installed = installer::is_agy_cli_installed(&self.paths);
+        self.autostart_enabled = installer::is_autostart_enabled(&self.paths);
+    }
+
+    fn start_install_or_update(&mut self, ctx: &egui::Context, force: bool, source: Option<String>) {
+        if self.state == AppState::Working {
+            return;
+        }
+        self.state = AppState::Working;
+        self.download_progress = None;
+        self.extracting = false;
+        self.status_text = if !self.installed {
+            "Installing Antigravity into ~/Antigravity...".to_string()
+        } else if force {
+            "Force reinstalling Antigravity...".to_string()
+        } else {
+            "Checking for Antigravity updates...".to_string()
+        };
+
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let paths = self.paths.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let outcome = installer::install_or_update(
+                &paths,
+                force,
+                source.as_deref(),
+                |ev| {
+                    let _ = tx.send(WorkerMsg::Event(ev));
+                    ctx_clone.request_repaint();
+                },
+            );
+            let _ = tx.send(WorkerMsg::InstallDone(outcome));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_agy_install(&mut self, ctx: &egui::Context) {
+        if self.state == AppState::Working {
+            return;
+        }
+        self.state = AppState::Working;
+        self.download_progress = None;
+        self.extracting = true;
+        self.status_text = "Installing agy CLI...".to_string();
+
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let res = installer::install_agy_cli(|ev| {
+                let _ = tx.send(WorkerMsg::Event(ev));
+                ctx_clone.request_repaint();
+            });
+            let _ = tx.send(WorkerMsg::AgyDone(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_uninstall(&mut self, ctx: &egui::Context, remove_manager: bool) {
+        if self.state == AppState::Working {
+            return;
+        }
+        self.state = AppState::Working;
+        self.download_progress = None;
+        self.extracting = true;
+        self.status_text = "Uninstalling Antigravity...".to_string();
+
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let paths = self.paths.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let res = installer::uninstall_antigravity(&paths, remove_manager, |ev| {
+                let _ = tx.send(WorkerMsg::Event(ev));
+                ctx_clone.request_repaint();
+            })
+            .map(|_| remove_manager);
+            let _ = tx.send(WorkerMsg::UninstallDone(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn poll_worker(&mut self) {
+        let mut done_install = None;
+        let mut done_agy = None;
+        let mut done_uninstall = None;
+
+        if let Some(rx) = &self.rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    WorkerMsg::Event(ProgressEvent::Log(line)) => self.logs.push(line),
+                    WorkerMsg::Event(ProgressEvent::Status(s)) => self.status_text = s,
+                    WorkerMsg::Event(ProgressEvent::Download { downloaded, total }) => {
+                        self.extracting = false;
+                        self.download_progress = Some((downloaded, total));
+                        let mb = downloaded as f64 / (1024.0 * 1024.0);
+                        if let Some(tot) = total {
+                            let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                            let pct = ((downloaded as f64 / tot.max(1) as f64) * 100.0).min(100.0);
+                            self.status_text =
+                                format!("Downloading {mb:.1} / {tot_mb:.1} MB ({pct:.0}%)");
+                        } else {
+                            self.status_text = format!("Downloading {mb:.1} MB...");
+                        }
+                    }
+                    WorkerMsg::Event(ProgressEvent::Extracting) => {
+                        self.download_progress = None;
+                        self.extracting = true;
+                    }
+                    WorkerMsg::InstallDone(o) => done_install = Some(o),
+                    WorkerMsg::AgyDone(r) => done_agy = Some(r),
+                    WorkerMsg::UninstallDone(r) => done_uninstall = Some(r),
+                }
+            }
+        }
+
+        if let Some(outcome) = done_install {
+            self.rx = None;
+            self.download_progress = None;
+            self.extracting = false;
+            self.last_checked = Local::now().format("Checked %H:%M:%S").to_string();
+            self.refresh_status();
+
+            match outcome {
+                InstallOutcome::Installed => {
+                    self.state = AppState::UpToDate;
+                    self.status_text = "Antigravity installed successfully!".to_string();
+                    notify::send_notification(
+                        "Antigravity Installed",
+                        "Antigravity is installed in ~/Antigravity.",
+                        false,
+                        false,
+                    );
+                }
+                InstallOutcome::Updated => {
+                    self.state = AppState::UpToDate;
+                    self.status_text = "Antigravity updated to the latest version!".to_string();
+                    notify::send_notification(
+                        "Antigravity Updated",
+                        "Antigravity has been updated to the latest version.",
+                        false,
+                        false,
+                    );
+                }
+                InstallOutcome::AlreadyUpToDate => {
+                    self.state = AppState::UpToDate;
+                    self.status_text = "Antigravity is already up to date".to_string();
+                }
+                InstallOutcome::AppRunning => {
+                    self.state = AppState::AppRunning;
+                    self.status_text =
+                        "Antigravity is running — close it or click Force Reinstall".to_string();
+                }
+                InstallOutcome::Failed(err) => {
+                    self.state = AppState::Error;
+                    self.status_text = format!("Failed: {err}");
+                    notify::send_notification("Antigravity Error", &err, true, false);
+                }
+            }
+        }
+
+        if let Some(res) = done_agy {
+            self.rx = None;
+            self.extracting = false;
+            self.refresh_status();
+            match res {
+                Ok(()) => {
+                    self.state = AppState::UpToDate;
+                    self.status_text = "agy CLI installed successfully!".to_string();
+                }
+                Err(e) => {
+                    self.state = AppState::Error;
+                    self.status_text = format!("agy CLI install failed: {e}");
+                    self.logs.push(format!("Error: {e}"));
+                }
+            }
+        }
+
+        if let Some(res) = done_uninstall {
+            self.rx = None;
+            self.extracting = false;
+            self.refresh_status();
+            match res {
+                Ok(removed_mgr) => {
+                    self.state = AppState::Idle;
+                    self.status_text = if removed_mgr {
+                        "Antigravity & manager uninstalled".to_string()
+                    } else {
+                        "Antigravity uninstalled (settings in ~/.gemini preserved)".to_string()
+                    };
+                    notify::send_notification(
+                        "Antigravity Uninstalled",
+                        "Antigravity has been removed from ~/Antigravity.",
+                        false,
+                        false,
+                    );
+                }
+                Err(e) => {
+                    self.state = AppState::Error;
+                    self.status_text = e.clone();
+                    self.logs.push(format!("Error: {e}"));
+                }
+            }
+        }
+    }
+}
+
+fn line_color(line: &str) -> egui::Color32 {
+    if line.starts_with("Error:") || line.contains("Failed") {
+        egui::Color32::from_rgb(252, 165, 165)
+    } else if line.contains("running") || line.starts_with("Note:") {
+        egui::Color32::from_rgb(252, 211, 77)
+    } else if line.contains("Installed") || line.contains("up to date") || line.contains("complete")
+    {
+        egui::Color32::from_rgb(110, 231, 183)
+    } else {
+        egui::Color32::from_rgb(200, 208, 226)
+    }
+}
+
+impl eframe::App for ManagerApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.apply_theme(&ctx);
+
+        // Auto-check updates on open if already installed (or if user passed --force / tarball)
+        if !self.auto_started {
+            self.auto_started = true;
+            if self.installed || self.initial_force || self.initial_source.is_some() {
+                let src = self.initial_source.clone();
+                self.start_install_or_update(&ctx, self.initial_force, src);
+            }
+        }
+
+        self.poll_worker();
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(18.0))
+            .show(ui, |ui| {
+                // Header
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("Antigravity Manager")
+                                .size(19.0)
+                                .strong()
+                                .color(egui::Color32::from_rgb(238, 241, 248)),
+                        );
+                        let ver_str = match (&self.installed_version, self.installed) {
+                            (Some(v), true) => format!("v{v}"),
+                            (None, true) => "Installed".to_string(),
+                            (_, false) => "Not installed".to_string(),
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{ver_str} • {} • {}",
+                                self.deps_report.distro.pretty_name, self.last_checked
+                            ))
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(138, 146, 168)),
+                        );
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (badge_text, badge_bg, badge_fg) = match self.state {
+                            AppState::Idle => (
+                                if self.installed { "READY" } else { "NOT INSTALLED" },
+                                egui::Color32::from_rgb(44, 49, 66),
+                                egui::Color32::from_rgb(185, 192, 212),
+                            ),
+                            AppState::Working => (
+                                "WORKING",
+                                egui::Color32::from_rgb(30, 58, 110),
+                                egui::Color32::from_rgb(130, 180, 255),
+                            ),
+                            AppState::UpToDate => (
+                                "UP TO DATE",
+                                egui::Color32::from_rgb(22, 74, 52),
+                                egui::Color32::from_rgb(110, 231, 183),
+                            ),
+                            AppState::AppRunning => (
+                                "APP OPEN",
+                                egui::Color32::from_rgb(92, 62, 20),
+                                egui::Color32::from_rgb(252, 211, 77),
+                            ),
+                            AppState::Error => (
+                                "ERROR",
+                                egui::Color32::from_rgb(96, 28, 36),
+                                egui::Color32::from_rgb(252, 165, 165),
+                            ),
+                        };
+
+                        egui::Frame::new()
+                            .fill(badge_bg)
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(badge_text)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(badge_fg),
+                                );
+                            });
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // Missing distro dependencies warning banner
+                if !self.deps_report.missing.is_empty() {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(54, 38, 16))
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgb(140, 96, 30),
+                        ))
+                        .corner_radius(8.0)
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Missing {} distro dependencies for Antigravity / agy",
+                                        self.deps_report.missing.len()
+                                    ))
+                                    .strong()
+                                    .size(12.5)
+                                    .color(egui::Color32::from_rgb(252, 211, 77)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if let Some(ref cmd) = self.deps_report.install_command {
+                                            if ui.small_button("Copy Install Command").clicked() {
+                                                ctx.copy_text(cmd.clone());
+                                                self.logs.push(format!(
+                                                    "Copied dependency install command: {cmd}"
+                                                ));
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                            for dep in &self.deps_report.missing {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "• {} ({}) — {}",
+                                        dep.label, dep.package, dep.reason
+                                    ))
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(235, 215, 175)),
+                                );
+                            }
+                            if let Some(ref cmd) = self.deps_report.install_command {
+                                ui.label(
+                                    egui::RichText::new(cmd)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(253, 230, 138)),
+                                );
+                            }
+                        });
+                    ui.add_space(10.0);
+                }
+
+                // Status + progress card
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(24, 27, 38))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 47, 64)))
+                    .corner_radius(8.0)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(&self.status_text)
+                                .size(13.5)
+                                .color(egui::Color32::from_rgb(224, 229, 240)),
+                        );
+                        ui.add_space(8.0);
+
+                        let (progress_val, animate) = match self.state {
+                            AppState::Working => {
+                                if let Some((dl, Some(tot))) = self.download_progress {
+                                    ((dl as f32 / tot.max(1) as f32).clamp(0.0, 1.0), false)
+                                } else {
+                                    let t = (ctx.input(|i| i.time) * 0.65) % 1.0;
+                                    (t as f32, true)
+                                }
+                            }
+                            AppState::UpToDate => (1.0, false),
+                            _ => (0.0, false),
+                        };
+                        ui.add(egui::ProgressBar::new(progress_val).animate(animate));
+                        if self.state == AppState::Working {
+                            ctx.request_repaint();
+                        }
+                    });
+
+                ui.add_space(8.0);
+
+                // Quick settings & CLI strip
+                ui.horizontal(|ui| {
+                    let mut autostart = self.autostart_enabled;
+                    if ui
+                        .checkbox(&mut autostart, "Autostart Tray (12:00 AM daily check)")
+                        .changed()
+                    {
+                        match installer::set_autostart(&self.paths, autostart) {
+                            Ok(()) => {
+                                self.autostart_enabled = autostart;
+                                self.logs.push(if autostart {
+                                    "Enabled tray autostart on login (12:00 AM schedule).".into()
+                                } else {
+                                    "Disabled tray autostart.".into()
+                                });
+                            }
+                            Err(e) => self.logs.push(format!("Error: {e}")),
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let is_busy = self.state == AppState::Working;
+                        if ui
+                            .add_enabled(
+                                !is_busy,
+                                egui::Button::new(if self.agy_installed {
+                                    "Reinstall agy CLI"
+                                } else {
+                                    "Install agy CLI"
+                                })
+                                .corner_radius(6.0),
+                            )
+                            .clicked()
+                        {
+                            self.start_agy_install(&ctx);
+                        }
+                        if self.agy_installed {
+                            ui.label(
+                                egui::RichText::new("agy CLI ✓")
+                                    .size(11.5)
+                                    .color(egui::Color32::from_rgb(110, 231, 183)),
+                            );
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // Live log output card
+                let avail_height = (ui.available_height() - 48.0).max(100.0);
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(11, 13, 19))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 42, 56)))
+                    .corner_radius(8.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(avail_height)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                if self.logs.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("Ready.")
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(egui::Color32::from_rgb(100, 108, 130)),
+                                    );
+                                } else {
+                                    for line in &self.logs {
+                                        ui.label(
+                                            egui::RichText::new(line)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(line_color(line)),
+                                        );
+                                    }
+                                }
+                            });
+                    });
+
+                ui.add_space(12.0);
+
+                // Bottom action bar
+                ui.horizontal(|ui| {
+                    let is_busy = self.state == AppState::Working;
+                    let primary_label = if self.installed {
+                        "Check & Update"
+                    } else {
+                        "Install Antigravity"
+                    };
+
+                    let primary_btn =
+                        egui::Button::new(egui::RichText::new(primary_label).strong())
+                            .fill(egui::Color32::from_rgb(66, 108, 245))
+                            .corner_radius(6.0);
+                    if ui.add_enabled(!is_busy, primary_btn).clicked() {
+                        self.start_install_or_update(&ctx, false, None);
+                    }
+
+                    if self.installed {
+                        let force_btn = egui::Button::new("Force Reinstall").corner_radius(6.0);
+                        if ui.add_enabled(!is_busy, force_btn).clicked() {
+                            self.start_install_or_update(&ctx, true, None);
+                        }
+
+                        let uninstall_btn = egui::Button::new(
+                            egui::RichText::new("Uninstall…")
+                                .color(egui::Color32::from_rgb(252, 165, 165)),
+                        )
+                        .corner_radius(6.0);
+                        if ui.add_enabled(!is_busy, uninstall_btn).clicked() {
+                            self.uninstall_remove_manager = false;
+                            self.show_uninstall_modal = true;
+                        }
+                    }
+
+                    let tray_btn = egui::Button::new("Start Tray").corner_radius(6.0);
+                    if ui.add(tray_btn).clicked() {
+                        let exe = installer::persistent_manager_exe(&self.paths);
+                        let _ = Command::new(exe).arg("--tray").spawn();
+                        self.logs
+                            .push("Started system tray icon in background.".to_string());
+                    }
+
+                    let copy_btn = egui::Button::new("Copy Logs").corner_radius(6.0);
+                    if ui.add_enabled(!self.logs.is_empty(), copy_btn).clicked() {
+                        ctx.copy_text(self.logs.join("\n"));
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new("Close").corner_radius(6.0)).clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                });
+            });
+
+        // Uninstall confirmation modal
+        if self.show_uninstall_modal {
+            let app_running = installer::is_antigravity_running(&self.paths.install_dir);
+            egui::Window::new("Confirm Uninstall")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.set_min_width(390.0);
+                    ui.label("The following paths will be removed:");
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "• {}\n• {}\n• {}",
+                            self.paths.install_dir.display(),
+                            self.paths.app_symlink.display(),
+                            self.paths.desktop_file.display()
+                        ))
+                        .monospace()
+                        .size(11.5),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Your settings and login in ~/.gemini will be kept.")
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(138, 146, 168)),
+                    );
+                    ui.add_space(8.0);
+                    ui.checkbox(
+                        &mut self.uninstall_remove_manager,
+                        "Also remove tray autostart & manager binaries",
+                    );
+
+                    if app_running {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Antigravity is currently running. Close it first to uninstall.",
+                            )
+                            .color(egui::Color32::from_rgb(252, 211, 77)),
+                        );
+                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.show_uninstall_modal = false;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let confirm_btn = egui::Button::new(
+                                egui::RichText::new("Uninstall")
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_rgb(185, 45, 55));
+                            if ui.add_enabled(!app_running, confirm_btn).clicked() {
+                                let rm_mgr = self.uninstall_remove_manager;
+                                self.show_uninstall_modal = false;
+                                self.start_uninstall(&ctx, rm_mgr);
+                            }
+                        });
+                    });
+                });
+        }
+    }
+}
+
+fn print_help() {
+    println!(
+        "antigravity-manager — Pure-Rust installer, updater & tray daemon for Google Antigravity\n\
+         \n\
+         Usage:\n\
+           antigravity-manager                     Launch the GUI installer/updater\n\
+           antigravity-manager --tray              Run background system tray (12:00 AM auto-check)\n\
+           antigravity-manager --update [--force]  Run headless CLI install/update\n\
+           antigravity-manager --install-agy       Install the agy CLI\n\
+           antigravity-manager --uninstall [--remove-manager]\n\
+           antigravity-manager --enable-tray       Enable XDG autostart & remove legacy systemd timer\n\
+           antigravity-manager --disable-tray      Disable XDG autostart & remove legacy systemd timer\n\
+           antigravity-manager --check-deps        Check native Linux distro dependencies\n\
+           antigravity-manager [TARBALL_OR_URL]    Install/update from a local .tar.gz or URL"
+    );
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let paths = Paths::resolve();
+
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_help();
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--tray") {
+        tray::run_tray(paths);
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--check-deps") {
+        let report = deps::check_dependencies();
+        println!("Distro: {}", report.distro.pretty_name);
+        if report.missing.is_empty() {
+            println!("All required native dependencies are installed.");
+        } else {
+            println!("Missing dependencies:");
+            for d in &report.missing {
+                println!("  - {} ({}) — {}", d.label, d.package, d.reason);
+            }
+            if let Some(cmd) = report.install_command {
+                println!("\nInstall with:\n  {cmd}");
+            }
+        }
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--enable-tray") {
+        if let Err(e) = installer::set_autostart(&paths, true) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        println!("Enabled tray autostart: {}", paths.autostart_file.display());
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--disable-tray") {
+        if let Err(e) = installer::set_autostart(&paths, false) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        println!("Disabled tray autostart and cleaned up legacy systemd timer.");
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--install-agy") {
+        match installer::install_agy_cli(|ev| {
+            if let ProgressEvent::Log(l) = ev {
+                println!("{l}");
+            }
+        }) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.iter().any(|a| a == "--uninstall") {
+        let remove_mgr = args.iter().any(|a| a == "--remove-manager");
+        match installer::uninstall_antigravity(&paths, remove_mgr, |ev| {
+            if let ProgressEvent::Log(l) = ev {
+                println!("{l}");
+            }
+        }) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let force = args.iter().any(|a| a == "-f" || a == "--force");
+    let source = args.iter().find(|a| !a.starts_with('-')).cloned();
+    let cli_mode = args
+        .iter()
+        .any(|a| a == "--update" || a == "--install" || a == "--cli");
+
+    if cli_mode {
+        let outcome = installer::install_or_update(&paths, force, source.as_deref(), |ev| {
+            if let ProgressEvent::Log(l) = ev {
+                println!("{l}");
+            }
+        });
+        match outcome {
+            InstallOutcome::Installed
+            | InstallOutcome::Updated
+            | InstallOutcome::AlreadyUpToDate => return Ok(()),
+            InstallOutcome::AppRunning | InstallOutcome::Failed(_) => std::process::exit(1),
+        }
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([640.0, 460.0])
+            .with_min_inner_size([520.0, 360.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Antigravity Manager",
+        options,
+        Box::new(move |_cc| Ok(Box::new(ManagerApp::new(force, source)))),
+    )
+}

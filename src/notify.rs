@@ -20,7 +20,6 @@ pub fn is_screen_active() -> bool {
         }
     }
 
-    // Fallback: check loginctl if available
     if let Ok(user) = std::env::var("USER") {
         if let Ok(out) = Command::new("loginctl")
             .args(["list-sessions", "--no-legend"])
@@ -69,7 +68,7 @@ pub fn send_notification(summary: &str, body: &str, critical: bool, check_screen
             Some("org.freedesktop.Notifications"),
             "Notify",
             &(
-                "Antigravity Updater",
+                "Antigravity Manager",
                 0u32,
                 "system-software-update",
                 summary,
@@ -84,9 +83,8 @@ pub fn send_notification(summary: &str, body: &str, critical: bool, check_screen
         }
     }
 
-    // Fallback to notify-send if D-Bus call failed
     let urgency_str = if critical { "critical" } else { "normal" };
     let _ = Command::new("notify-send")
-        .args(["-u", urgency_str, "-a", "Antigravity Updater", summary, body])
+        .args(["-u", urgency_str, "-a", "Antigravity Manager", summary, body])
         .status();
 }

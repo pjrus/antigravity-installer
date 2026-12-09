@@ -1,0 +1,741 @@
+use flate2::read::GzDecoder;
+use regex::Regex;
+use reqwest::blocking::Client;
+use std::collections::HashSet;
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tar::Archive;
+
+const DOWNLOAD_PAGE: &str = "https://antigravity.google/download";
+const AGY_CLI_INSTALL_URL: &str = "https://antigravity.google/cli/install.sh";
+
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub home: PathBuf,
+    pub install_dir: PathBuf,
+    pub bin_dir: PathBuf,
+    pub app_dir: PathBuf,
+    pub autostart_dir: PathBuf,
+    pub manager_bin: PathBuf,
+    pub manager_appimage: PathBuf,
+    pub update_symlink: PathBuf,
+    pub app_symlink: PathBuf,
+    pub desktop_file: PathBuf,
+    pub autostart_file: PathBuf,
+    pub meta_file: PathBuf,
+    pub state_file: PathBuf,
+}
+
+impl Paths {
+    pub fn resolve() -> Self {
+        let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".to_string()));
+        let install_dir = env::var("ANTIGRAVITY_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home.join("Antigravity"));
+        let bin_dir = home.join(".local/bin");
+        let app_dir = home.join(".local/share/applications");
+        let autostart_dir = home.join(".config/autostart");
+        Self {
+            manager_bin: bin_dir.join("antigravity-manager"),
+            manager_appimage: bin_dir.join("antigravity-manager.AppImage"),
+            update_symlink: bin_dir.join("antigravity-update"),
+            app_symlink: bin_dir.join("antigravity"),
+            desktop_file: app_dir.join("antigravity.desktop"),
+            autostart_file: autostart_dir.join("antigravity-updater-tray.desktop"),
+            meta_file: install_dir.join(".install-meta"),
+            state_file: home.join(".local/state/antigravity-updater/last-auto-check"),
+            home,
+            install_dir,
+            bin_dir,
+            app_dir,
+            autostart_dir,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ProgressEvent {
+    Log(String),
+    Status(String),
+    Download { downloaded: u64, total: Option<u64> },
+    Extracting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallOutcome {
+    Installed,
+    Updated,
+    AlreadyUpToDate,
+    AppRunning,
+    Failed(String),
+}
+
+pub fn detect_arch() -> Result<&'static str, String> {
+    match env::consts::ARCH {
+        "x86_64" => Ok("linux-x64"),
+        "aarch64" => Ok("linux-arm64"),
+        other => Err(format!("Unsupported architecture: {other}")),
+    }
+}
+
+/// Pure-Rust /proc scan to check if any process is running from ~/Antigravity.
+pub fn is_antigravity_running(install_dir: &Path) -> bool {
+    let prefix = format!("{}/", install_dir.display());
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let pid_path = entry.path();
+        if let Ok(exe) = fs::read_link(pid_path.join("exe")) {
+            if exe.to_string_lossy().starts_with(&prefix) {
+                return true;
+            }
+        }
+        if let Ok(cmdline) = fs::read(pid_path.join("cmdline")) {
+            let cmd = String::from_utf8_lossy(&cmdline);
+            if cmd.contains(&prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn read_installed_version(install_dir: &Path) -> Option<String> {
+    let pkg_json = install_dir.join("resources/app/package.json");
+    let text = fs::read_to_string(pkg_json).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("\"version\":") {
+            let ver = rest.trim().trim_matches(|c| c == '"' || c == ',');
+            if !ver.is_empty() {
+                return Some(ver.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn is_installed(paths: &Paths) -> bool {
+    find_binary(&paths.install_dir).is_some()
+}
+
+pub fn is_autostart_enabled(paths: &Paths) -> bool {
+    paths.autostart_file.is_file()
+}
+
+pub fn is_agy_cli_installed(paths: &Paths) -> bool {
+    crate::deps::command_exists("agy") || paths.bin_dir.join("agy").is_file()
+}
+
+pub fn persistent_manager_exe(paths: &Paths) -> PathBuf {
+    if paths.manager_bin.exists() || paths.manager_bin.symlink_metadata().is_ok() {
+        return paths.manager_bin.clone();
+    }
+    if let Ok(appimage) = env::var("APPIMAGE") {
+        if !appimage.is_empty() {
+            return PathBuf::from(appimage);
+        }
+    }
+    env::current_exe().unwrap_or_else(|_| paths.manager_bin.clone())
+}
+
+pub fn self_install_binary(paths: &Paths) -> Result<(), String> {
+    fs::create_dir_all(&paths.bin_dir).map_err(|e| format!("create bin dir failed: {e}"))?;
+
+    if let Ok(appimage) = env::var("APPIMAGE") {
+        if !appimage.is_empty() {
+            let src = fs::canonicalize(&appimage).unwrap_or_else(|_| PathBuf::from(&appimage));
+            let dst_canon = fs::canonicalize(&paths.manager_appimage).ok();
+            if dst_canon.as_ref() != Some(&src) {
+                let tmp = paths.bin_dir.join(".antigravity-manager.AppImage.tmp");
+                fs::copy(&src, &tmp).map_err(|e| format!("copy AppImage failed: {e}"))?;
+                let mut perms = fs::metadata(&tmp)
+                    .map_err(|e| format!("metadata failed: {e}"))?
+                    .permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(&tmp, perms).map_err(|e| format!("chmod failed: {e}"))?;
+                fs::rename(&tmp, &paths.manager_appimage)
+                    .map_err(|e| format!("rename AppImage failed: {e}"))?;
+            }
+            let _ = fs::remove_file(&paths.manager_bin);
+            symlink(&paths.manager_appimage, &paths.manager_bin)
+                .map_err(|e| format!("symlink manager_bin failed: {e}"))?;
+            let _ = fs::remove_file(&paths.update_symlink);
+            let _ = symlink(&paths.manager_appimage, &paths.update_symlink);
+            return Ok(());
+        }
+    }
+
+    let current = env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let current_canon = fs::canonicalize(&current).unwrap_or(current);
+
+    let target_canon = fs::canonicalize(&paths.manager_bin).ok();
+    if target_canon.as_ref() != Some(&current_canon) {
+        let tmp = paths.bin_dir.join(".antigravity-manager.tmp");
+        fs::copy(&current_canon, &tmp).map_err(|e| format!("copy binary failed: {e}"))?;
+        let mut perms = fs::metadata(&tmp)
+            .map_err(|e| format!("metadata failed: {e}"))?
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tmp, perms).map_err(|e| format!("chmod failed: {e}"))?;
+        fs::rename(&tmp, &paths.manager_bin).map_err(|e| format!("rename binary failed: {e}"))?;
+    }
+
+    let _ = fs::remove_file(&paths.update_symlink);
+    let _ = symlink(&paths.manager_bin, &paths.update_symlink);
+    Ok(())
+}
+
+pub fn cleanup_legacy_systemd(paths: &Paths) {
+    let systemd_dir = paths.home.join(".config/systemd/user");
+    let legacy_timer = systemd_dir.join("antigravity-update.timer");
+    let legacy_service = systemd_dir.join("antigravity-update.service");
+    let legacy_runner = paths.bin_dir.join("antigravity-scheduled-update");
+
+    let mut removed = false;
+    if crate::deps::command_exists("systemctl") {
+        let _ = Command::new("systemctl")
+            .args(["--user", "disable", "--now", "antigravity-update.timer"])
+            .output();
+    }
+    for f in [legacy_timer, legacy_service, legacy_runner] {
+        if f.exists() && fs::remove_file(&f).is_ok() {
+            removed = true;
+        }
+    }
+    if removed && crate::deps::command_exists("systemctl") {
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .output();
+    }
+}
+
+pub fn set_autostart(paths: &Paths, enable: bool) -> Result<(), String> {
+    cleanup_legacy_systemd(paths);
+    if enable {
+        let _ = self_install_binary(paths);
+        fs::create_dir_all(&paths.autostart_dir)
+            .map_err(|e| format!("Failed to create autostart dir: {e}"))?;
+        let content = format!(
+            "[Desktop Entry]\n\
+             Name=Antigravity Manager Tray\n\
+             Comment=Background system tray and 12:00 AM auto-updater for Antigravity\n\
+             Exec={} --tray\n\
+             Icon=system-software-update\n\
+             Terminal=false\n\
+             Type=Application\n\
+             Categories=Utility;\n\
+             X-GNOME-Autostart-enabled=true\n",
+            paths.manager_bin.display()
+        );
+        fs::write(&paths.autostart_file, content)
+            .map_err(|e| format!("Failed to write autostart file: {e}"))?;
+    } else if paths.autostart_file.exists() {
+        fs::remove_file(&paths.autostart_file)
+            .map_err(|e| format!("Failed to remove autostart file: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn find_binary(dir: &Path) -> Option<PathBuf> {
+    for rel in [
+        "antigravity",
+        "bin/antigravity",
+        "Antigravity",
+        "bin/Antigravity",
+    ] {
+        let p = dir.join(rel);
+        if p.is_file() {
+            if let Ok(meta) = fs::metadata(&p) {
+                if meta.permissions().mode() & 0o111 != 0 {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_icon(dir: &Path) -> Option<PathBuf> {
+    for rel in [
+        "resources/app/assets/icon.png",
+        "resources/app/resources/linux/code.png",
+        "resources/app/out/media/code-icon.svg",
+    ] {
+        let p = dir.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn build_http_client() -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_secs(300))
+        .connect_timeout(Duration::from_secs(20))
+        .user_agent("antigravity-manager/0.2")
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))
+}
+
+fn discover_download_url(client: &Client, arch: &str) -> Result<String, String> {
+    let html = client
+        .get(DOWNLOAD_PAGE)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.text())
+        .map_err(|e| format!("Failed to fetch {DOWNLOAD_PAGE}: {e}"))?;
+
+    let url_re = Regex::new(&format!(
+        r#"https://[^"'\s]+{}[^"'\s]*\.tar\.gz"#,
+        regex::escape(arch)
+    ))
+    .map_err(|e| format!("Regex error: {e}"))?;
+
+    if let Some(m) = url_re.find(&html) {
+        return Ok(m.as_str().to_string());
+    }
+
+    let js_re = Regex::new(r#"(?:main|chunk)-[A-Za-z0-9_-]+\.js"#)
+        .map_err(|e| format!("Regex error: {e}"))?;
+    let mut seen = HashSet::new();
+
+    for m in js_re.find_iter(&html) {
+        let js_file = m.as_str();
+        if !seen.insert(js_file.to_string()) {
+            continue;
+        }
+        let js_url = format!("https://antigravity.google/{js_file}");
+        if let Ok(resp) = client.get(&js_url).send().and_then(|r| r.error_for_status()) {
+            if let Ok(body) = resp.text() {
+                if let Some(found) = url_re.find(&body) {
+                    return Ok(found.as_str().to_string());
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "Could not find a {arch} .tar.gz download link on {DOWNLOAD_PAGE}."
+    ))
+}
+
+fn unique_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = env::temp_dir().join(format!("{prefix}-{}-{ts}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
+    Ok(dir)
+}
+
+pub fn install_or_update<F>(
+    paths: &Paths,
+    force: bool,
+    source_override: Option<&str>,
+    mut on_event: F,
+) -> InstallOutcome
+where
+    F: FnMut(ProgressEvent),
+{
+    let was_installed = is_installed(paths);
+
+    if !force && is_antigravity_running(&paths.install_dir) {
+        on_event(ProgressEvent::Log(format!(
+            "Antigravity is currently running from {}. Close it first or use Force Update.",
+            paths.install_dir.display()
+        )));
+        return InstallOutcome::AppRunning;
+    }
+
+    let arch = match detect_arch() {
+        Ok(a) => a,
+        Err(e) => return InstallOutcome::Failed(e),
+    };
+
+    let tmp_dir = match unique_temp_dir("antigravity-install") {
+        Ok(d) => d,
+        Err(e) => return InstallOutcome::Failed(e),
+    };
+    let tarball_path = tmp_dir.join("Antigravity.tar.gz");
+
+    let result = (|| -> Result<InstallOutcome, String> {
+        let client = build_http_client()?;
+        let source_id: String;
+
+        if let Some(src) = source_override {
+            let local = Path::new(src);
+            if local.is_file() {
+                on_event(ProgressEvent::Status("Copying local tarball...".into()));
+                on_event(ProgressEvent::Log(format!("Using local tarball: {src}")));
+                fs::copy(local, &tarball_path)
+                    .map_err(|e| format!("Failed to copy local tarball: {e}"))?;
+                source_id = format!("local:{src}");
+            } else {
+                on_event(ProgressEvent::Status("Downloading tarball...".into()));
+                on_event(ProgressEvent::Log(format!("Downloading: {src}")));
+                download_file(&client, src, &tarball_path, &mut on_event)?;
+                source_id = src.to_string();
+            }
+        } else {
+            on_event(ProgressEvent::Status(format!(
+                "Checking {DOWNLOAD_PAGE} for latest {arch} build..."
+            )));
+            on_event(ProgressEvent::Log(format!(
+                "Checking {DOWNLOAD_PAGE} ({arch})..."
+            )));
+            let url = discover_download_url(&client, arch)?;
+
+            if !force {
+                if let Ok(meta) = fs::read_to_string(&paths.meta_file) {
+                    if meta.trim() == url && was_installed {
+                        on_event(ProgressEvent::Log(format!(
+                            "Antigravity is already up to date ({url})."
+                        )));
+                        let _ = self_install_binary(paths);
+                        return Ok(InstallOutcome::AlreadyUpToDate);
+                    }
+                }
+            }
+
+            on_event(ProgressEvent::Status("Downloading Antigravity...".into()));
+            on_event(ProgressEvent::Log(format!("Downloading: {url}")));
+            download_file(&client, &url, &tarball_path, &mut on_event)?;
+            source_id = url;
+        }
+
+        // Pure-Rust tar.gz extraction
+        on_event(ProgressEvent::Extracting);
+        on_event(ProgressEvent::Status("Extracting archive...".into()));
+        on_event(ProgressEvent::Log("Extracting archive (pure Rust)...".into()));
+
+        let extract_dir = tmp_dir.join("extract");
+        fs::create_dir_all(&extract_dir)
+            .map_err(|e| format!("Failed to create extract dir: {e}"))?;
+
+        let tar_gz = File::open(&tarball_path)
+            .map_err(|e| format!("Failed to open downloaded archive: {e}"))?;
+        let dec = GzDecoder::new(tar_gz);
+        let mut archive = Archive::new(dec);
+        archive
+            .unpack(&extract_dir)
+            .map_err(|e| format!("Failed to extract tarball: {e}"))?;
+
+        // Flatten single top-level directory
+        let mut top_entries: Vec<PathBuf> = fs::read_dir(&extract_dir)
+            .map_err(|e| format!("Failed to inspect extracted dir: {e}"))?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+
+        let stage_dir = if top_entries.len() == 1 && top_entries[0].is_dir() {
+            top_entries.remove(0)
+        } else {
+            extract_dir
+        };
+
+        if find_binary(&stage_dir).is_none() {
+            return Err("Could not find the antigravity executable inside the archive.".into());
+        }
+
+        // Move into ~/Antigravity (with rollback if rename fails across filesystems, fallback to copy)
+        on_event(ProgressEvent::Status("Installing into ~/Antigravity...".into()));
+        let backup_dir = if paths.install_dir.exists() {
+            let bak = paths.home.join(format!(".Antigravity.bak.{}", std::process::id()));
+            fs::rename(&paths.install_dir, &bak)
+                .map_err(|e| format!("Failed to back up existing ~/Antigravity: {e}"))?;
+            Some(bak)
+        } else {
+            None
+        };
+
+        if let Err(move_err) = move_dir(&stage_dir, &paths.install_dir) {
+            if let Some(ref bak) = backup_dir {
+                let _ = fs::rename(bak, &paths.install_dir);
+            }
+            return Err(format!("Failed to install into ~/Antigravity: {move_err}"));
+        }
+
+        if let Some(bak) = backup_dir {
+            let _ = fs::remove_dir_all(bak);
+        }
+
+        fs::write(&paths.meta_file, format!("{source_id}\n"))
+            .map_err(|e| format!("Failed to write .install-meta: {e}"))?;
+
+        // Self-install manager + symlink + desktop launcher
+        if let Err(e) = self_install_binary(paths) {
+            on_event(ProgressEvent::Log(format!("Note: self-install skipped ({e})")));
+        }
+
+        let binary_path = find_binary(&paths.install_dir)
+            .ok_or_else(|| "Installed binary missing after move.".to_string())?;
+        fs::create_dir_all(&paths.bin_dir).map_err(|e| format!("create bin_dir: {e}"))?;
+        let _ = fs::remove_file(&paths.app_symlink);
+        symlink(&binary_path, &paths.app_symlink)
+            .map_err(|e| format!("Failed to symlink antigravity: {e}"))?;
+
+        write_desktop_entry(paths, &binary_path)?;
+
+        on_event(ProgressEvent::Log(format!(
+            "Installed Antigravity to: {}",
+            paths.install_dir.display()
+        )));
+        on_event(ProgressEvent::Log(format!(
+            "Desktop entry: {}",
+            paths.desktop_file.display()
+        )));
+
+        Ok(if was_installed {
+            InstallOutcome::Updated
+        } else {
+            InstallOutcome::Installed
+        })
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    match result {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            on_event(ProgressEvent::Log(format!("Error: {err}")));
+            InstallOutcome::Failed(err)
+        }
+    }
+}
+
+fn download_file<F>(
+    client: &Client,
+    url: &str,
+    dest: &Path,
+    on_event: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(ProgressEvent),
+{
+    let mut resp = client
+        .get(url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Download failed: {e}"))?;
+
+    let total = resp.content_length();
+    let mut file = File::create(dest).map_err(|e| format!("Failed to create temp file: {e}"))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut downloaded: u64 = 0;
+
+    loop {
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| format!("Read error during download: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("Write error during download: {e}"))?;
+        downloaded += n as u64;
+        on_event(ProgressEvent::Download { downloaded, total });
+    }
+    file.flush().map_err(|e| format!("Flush error: {e}"))?;
+    Ok(())
+}
+
+fn move_dir(src: &Path, dst: &Path) -> io::Result<()> {
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    copy_dir_recursive(src, dst)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let target = dst.join(entry.file_name());
+        if file_type.is_symlink() {
+            let link_target = fs::read_link(entry.path())?;
+            symlink(link_target, target)?;
+        } else if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+            let perms = fs::metadata(entry.path())?.permissions();
+            fs::set_permissions(&target, perms)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_desktop_entry(paths: &Paths, binary_path: &Path) -> Result<(), String> {
+    fs::create_dir_all(&paths.app_dir)
+        .map_err(|e| format!("Failed to create applications dir: {e}"))?;
+    let icon_line = find_icon(&paths.install_dir)
+        .map(|p| format!("Icon={}\n", p.display()))
+        .unwrap_or_default();
+
+    let content = format!(
+        "[Desktop Entry]\n\
+         Name=Antigravity\n\
+         Comment=Google Antigravity\n\
+         Exec={} %U\n\
+         {icon_line}\
+         Terminal=false\n\
+         Type=Application\n\
+         Categories=Development;IDE;\n\
+         StartupWMClass=Antigravity\n\
+         Actions=Update;\n\
+         \n\
+         [Desktop Action Update]\n\
+         Name=Update Antigravity\n\
+         Exec={}\n",
+        binary_path.display(),
+        paths.manager_bin.display()
+    );
+    fs::write(&paths.desktop_file, content)
+        .map_err(|e| format!("Failed to write desktop entry: {e}"))?;
+
+    if crate::deps::command_exists("update-desktop-database") {
+        let _ = Command::new("update-desktop-database")
+            .arg(&paths.app_dir)
+            .output();
+    }
+    Ok(())
+}
+
+pub fn install_agy_cli<F>(mut on_event: F) -> Result<(), String>
+where
+    F: FnMut(ProgressEvent),
+{
+    on_event(ProgressEvent::Status("Downloading agy CLI installer...".into()));
+    on_event(ProgressEvent::Log(format!("Fetching {AGY_CLI_INSTALL_URL}...")));
+    let client = build_http_client()?;
+    let script = client
+        .get(AGY_CLI_INSTALL_URL)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.text())
+        .map_err(|e| format!("Failed to fetch agy CLI installer: {e}"))?;
+
+    on_event(ProgressEvent::Status("Installing agy CLI...".into()));
+    let mut child = Command::new("bash")
+        .arg("-s")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to launch bash for agy installer: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .map_err(|e| format!("Failed to pipe installer script: {e}"))?;
+    }
+
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("agy CLI installer failed: {e}"))?;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if !line.trim().is_empty() {
+            on_event(ProgressEvent::Log(line.to_string()));
+        }
+    }
+    for line in String::from_utf8_lossy(&out.stderr).lines() {
+        if !line.trim().is_empty() {
+            on_event(ProgressEvent::Log(line.to_string()));
+        }
+    }
+
+    if out.status.success() {
+        on_event(ProgressEvent::Log("agy CLI installed successfully.".into()));
+        Ok(())
+    } else {
+        Err(format!(
+            "agy CLI installer exited with code {}",
+            out.status.code().unwrap_or(1)
+        ))
+    }
+}
+
+pub fn uninstall_antigravity<F>(
+    paths: &Paths,
+    remove_manager: bool,
+    mut on_event: F,
+) -> Result<(), String>
+where
+    F: FnMut(ProgressEvent),
+{
+    if is_antigravity_running(&paths.install_dir) {
+        return Err(format!(
+            "Antigravity is currently running from {}. Close it first before uninstalling.",
+            paths.install_dir.display()
+        ));
+    }
+
+    on_event(ProgressEvent::Status("Uninstalling Antigravity...".into()));
+
+    if paths.install_dir.exists() {
+        fs::remove_dir_all(&paths.install_dir)
+            .map_err(|e| format!("Failed to remove {}: {e}", paths.install_dir.display()))?;
+        on_event(ProgressEvent::Log(format!(
+            "Removed {}",
+            paths.install_dir.display()
+        )));
+    }
+
+    for f in [&paths.app_symlink, &paths.desktop_file] {
+        if f.exists() || f.symlink_metadata().is_ok() {
+            fs::remove_file(f)
+                .map_err(|e| format!("Failed to remove {}: {e}", f.display()))?;
+            on_event(ProgressEvent::Log(format!("Removed {}", f.display())));
+        }
+    }
+
+    if crate::deps::command_exists("update-desktop-database") {
+        let _ = Command::new("update-desktop-database")
+            .arg(&paths.app_dir)
+            .output();
+    }
+
+    if remove_manager {
+        cleanup_legacy_systemd(paths);
+        let _ = set_autostart(paths, false);
+        let _ = Command::new("pkill")
+            .args(["-f", "antigravity-manager --tray"])
+            .output();
+        for f in [
+            &paths.update_symlink,
+            &paths.manager_bin,
+            &paths.manager_appimage,
+        ] {
+            if f.exists() || f.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(f);
+                on_event(ProgressEvent::Log(format!("Removed {}", f.display())));
+            }
+        }
+        on_event(ProgressEvent::Log(
+            "Removed tray autostart and manager binaries.".into(),
+        ));
+    }
+
+    on_event(ProgressEvent::Log(
+        "Uninstall complete. Your settings/auth in ~/.gemini were preserved.".into(),
+    ));
+    Ok(())
+}

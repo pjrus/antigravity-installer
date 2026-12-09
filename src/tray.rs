@@ -1,10 +1,9 @@
+use crate::installer::{self, InstallOutcome, Paths};
 use crate::notify::send_notification;
 use chrono::{Local, NaiveDate};
 use ksni::blocking::TrayMethods;
-use std::env;
 use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -13,7 +12,7 @@ use std::time::Duration;
 struct AntigravityTray {
     status: Arc<Mutex<String>>,
     busy: Arc<AtomicBool>,
-    updater_path: PathBuf,
+    paths: Paths,
 }
 
 impl AntigravityTray {
@@ -23,11 +22,16 @@ impl AntigravityTray {
         }
     }
 
+    fn open_manager_window(&self) {
+        let exe = installer::persistent_manager_exe(&self.paths);
+        let _ = Command::new(exe).spawn();
+    }
+
     fn trigger_update(&self, force: bool, manual: bool) {
         if self.busy.swap(true, Ordering::SeqCst) {
             if manual {
                 send_notification(
-                    "Antigravity Updater",
+                    "Antigravity Manager",
                     "An update check is already in progress.",
                     false,
                     false,
@@ -36,16 +40,16 @@ impl AntigravityTray {
             return;
         }
 
-        let updater = self.updater_path.clone();
+        let paths = self.paths.clone();
         let status_arc = Arc::clone(&self.status);
         let busy_arc = Arc::clone(&self.busy);
 
         thread::spawn(move || {
-            let result = run_updater_process(&updater, force);
+            let outcome = installer::install_or_update(&paths, force, None, |_| {});
             let now_str = Local::now().format("%H:%M").to_string();
 
-            match result {
-                UpdateOutcome::Updated => {
+            match outcome {
+                InstallOutcome::Installed | InstallOutcome::Updated => {
                     if let Ok(mut s) = status_arc.lock() {
                         *s = format!("Updated ({now_str})");
                     }
@@ -56,7 +60,7 @@ impl AntigravityTray {
                         !manual,
                     );
                 }
-                UpdateOutcome::UpToDate => {
+                InstallOutcome::AlreadyUpToDate => {
                     if let Ok(mut s) = status_arc.lock() {
                         *s = format!("Up to date ({now_str})");
                     }
@@ -69,7 +73,7 @@ impl AntigravityTray {
                         );
                     }
                 }
-                UpdateOutcome::AppRunning => {
+                InstallOutcome::AppRunning => {
                     if let Ok(mut s) = status_arc.lock() {
                         *s = format!("Skipped — app open ({now_str})");
                     }
@@ -80,7 +84,7 @@ impl AntigravityTray {
                         !manual,
                     );
                 }
-                UpdateOutcome::Failed(err) => {
+                InstallOutcome::Failed(err) => {
                     if let Ok(mut s) = status_arc.lock() {
                         *s = format!("Update failed ({now_str})");
                     }
@@ -90,53 +94,6 @@ impl AntigravityTray {
 
             busy_arc.store(false, Ordering::SeqCst);
         });
-    }
-}
-
-enum UpdateOutcome {
-    Updated,
-    UpToDate,
-    AppRunning,
-    Failed(String),
-}
-
-fn run_updater_process(updater: &PathBuf, force: bool) -> UpdateOutcome {
-    if !updater.is_file() {
-        return UpdateOutcome::Failed(format!("Missing {}", updater.display()));
-    }
-
-    let mut cmd = Command::new(updater);
-    if force {
-        cmd.arg("--force");
-    }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    match cmd.output() {
-        Ok(out) => {
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            if out.status.success() {
-                if combined.contains("already up to date") {
-                    UpdateOutcome::UpToDate
-                } else {
-                    UpdateOutcome::Updated
-                }
-            } else if combined.contains("appears to be running") {
-                UpdateOutcome::AppRunning
-            } else {
-                let last_line = combined
-                    .lines()
-                    .rev()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("Check updater logs in the GUI.")
-                    .to_string();
-                UpdateOutcome::Failed(last_line)
-            }
-        }
-        Err(err) => UpdateOutcome::Failed(format!("Failed to start updater: {err}")),
     }
 }
 
@@ -150,7 +107,6 @@ fn generate_tray_icon() -> ksni::Icon {
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
 
-            // Rounded rect mask (radius 7)
             let dx = (fx - 16.0).abs() - 9.0;
             let dy = (fy - 16.0).abs() - 9.0;
             let outside = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - 7.0;
@@ -161,8 +117,6 @@ fn generate_tray_icon() -> ksni::Icon {
             }
 
             let alpha = ((0.5 - outside).clamp(0.0, 1.0) * 255.0) as u8;
-
-            // Upward chevron/arrow in center
             let cx = (fx - 16.0).abs();
             let in_chevron = (fy >= 8.0 && fy <= 19.0 && (cx - (fy - 8.5)).abs() <= 2.3)
                 || (cx <= 2.2 && fy >= 12.0 && fy <= 24.0);
@@ -188,11 +142,11 @@ fn generate_tray_icon() -> ksni::Icon {
 
 impl ksni::Tray for AntigravityTray {
     fn id(&self) -> String {
-        "antigravity-updater".to_string()
+        "antigravity-manager".to_string()
     }
 
     fn title(&self) -> String {
-        "Antigravity Updater".to_string()
+        "Antigravity Manager".to_string()
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -206,7 +160,7 @@ impl ksni::Tray for AntigravityTray {
             .map(|s| s.clone())
             .unwrap_or_else(|_| "Ready".to_string());
         ksni::ToolTip {
-            title: "Antigravity Updater".to_string(),
+            title: "Antigravity Manager".to_string(),
             description: format!("{status}\nDaily auto-check: 12:00 AM"),
             icon_name: String::new(),
             icon_pixmap: Vec::new(),
@@ -214,9 +168,7 @@ impl ksni::Tray for AntigravityTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        if let Ok(exe) = env::current_exe() {
-            let _ = Command::new(exe).spawn();
-        }
+        self.open_manager_window();
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -242,12 +194,8 @@ impl ksni::Tray for AntigravityTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Open Updater Window".to_string(),
-                activate: Box::new(|_| {
-                    if let Ok(exe) = env::current_exe() {
-                        let _ = Command::new(exe).spawn();
-                    }
-                }),
+                label: "Open Manager Window".to_string(),
+                activate: Box::new(|this: &mut Self| this.open_manager_window()),
                 ..Default::default()
             }
             .into(),
@@ -280,54 +228,44 @@ impl ksni::Tray for AntigravityTray {
     }
 }
 
-fn state_file_path() -> PathBuf {
-    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".local/state/antigravity-updater/last-auto-check")
-}
-
-fn read_last_check_date() -> Option<NaiveDate> {
-    let content = fs::read_to_string(state_file_path()).ok()?;
+fn read_last_check_date(paths: &Paths) -> Option<NaiveDate> {
+    let content = fs::read_to_string(&paths.state_file).ok()?;
     NaiveDate::parse_from_str(content.trim(), "%Y-%m-%d").ok()
 }
 
-fn write_last_check_date(date: NaiveDate) {
-    let path = state_file_path();
-    if let Some(parent) = path.parent() {
+fn write_last_check_date(paths: &Paths, date: NaiveDate) {
+    if let Some(parent) = paths.state_file.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(path, date.format("%Y-%m-%d").to_string());
+    let _ = fs::write(&paths.state_file, date.format("%Y-%m-%d").to_string());
 }
 
-pub fn run_tray() {
-    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let updater_path = PathBuf::from(home).join(".local/bin/antigravity-update");
+pub fn run_tray(paths: Paths) {
     let status = Arc::new(Mutex::new("Idle (12:00 AM schedule active)".to_string()));
     let busy = Arc::new(AtomicBool::new(false));
 
     let tray = AntigravityTray {
         status: Arc::clone(&status),
         busy: Arc::clone(&busy),
-        updater_path: updater_path.clone(),
+        paths: paths.clone(),
     };
 
     let _handle = tray.spawn().expect("Failed to start system tray icon");
 
-    // Record today on first run so launching mid-day waits for 12:00 AM,
-    // while subsequent days trigger at 00:00 (or on wake if missed).
-    if read_last_check_date().is_none() {
-        write_last_check_date(Local::now().date_naive());
+    if read_last_check_date(&paths).is_none() {
+        write_last_check_date(&paths, Local::now().date_naive());
     }
 
     loop {
         thread::sleep(Duration::from_secs(30));
         let today = Local::now().date_naive();
-        let last = read_last_check_date();
+        let last = read_last_check_date(&paths);
         if last.map(|d| d < today).unwrap_or(true) && !busy.swap(true, Ordering::SeqCst) {
-            write_last_check_date(today);
+            write_last_check_date(&paths, today);
             let now_str = Local::now().format("%H:%M").to_string();
-            let outcome = run_updater_process(&updater_path, false);
+            let outcome = installer::install_or_update(&paths, false, None, |_| {});
             match outcome {
-                UpdateOutcome::Updated => {
+                InstallOutcome::Installed | InstallOutcome::Updated => {
                     if let Ok(mut s) = status.lock() {
                         *s = format!("Updated ({now_str})");
                     }
@@ -338,12 +276,12 @@ pub fn run_tray() {
                         true,
                     );
                 }
-                UpdateOutcome::UpToDate => {
+                InstallOutcome::AlreadyUpToDate => {
                     if let Ok(mut s) = status.lock() {
                         *s = format!("Up to date ({now_str})");
                     }
                 }
-                UpdateOutcome::AppRunning => {
+                InstallOutcome::AppRunning => {
                     if let Ok(mut s) = status.lock() {
                         *s = format!("Skipped — app open ({now_str})");
                     }
@@ -354,7 +292,7 @@ pub fn run_tray() {
                         true,
                     );
                 }
-                UpdateOutcome::Failed(err) => {
+                InstallOutcome::Failed(err) => {
                     if let Ok(mut s) = status.lock() {
                         *s = format!("Auto-update failed ({now_str})");
                     }

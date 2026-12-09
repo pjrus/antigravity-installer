@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Antigravity Manager
+Comment=Pure-Rust installer, updater, and system tray for Google Antigravity
+Exec=antigravity-manager
+Icon=antigravity-manager
+Terminal=false
+Type=Application
+Categories=Development;Utility;
+StartupWMClass=antigravity-manager
