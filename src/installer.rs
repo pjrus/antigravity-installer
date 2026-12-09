@@ -290,6 +290,18 @@ pub fn is_agy_cli_installed(paths: &Paths) -> bool {
     crate::deps::command_exists("agy") || paths.bin_dir.join("agy").is_file()
 }
 
+pub fn is_running_as_appimage() -> bool {
+    env::var("APPIMAGE").map(|v| !v.is_empty()).unwrap_or(false)
+}
+
+pub fn is_manager_installed(paths: &Paths) -> bool {
+    if is_running_as_appimage() {
+        paths.manager_appimage.is_file() && paths.manager_bin.symlink_metadata().is_ok()
+    } else {
+        paths.manager_bin.is_file()
+    }
+}
+
 pub fn persistent_manager_exe(paths: &Paths) -> PathBuf {
     if paths.manager_bin.exists() || paths.manager_bin.symlink_metadata().is_ok() {
         return paths.manager_bin.clone();
@@ -326,6 +338,12 @@ pub fn self_install_binary(paths: &Paths) -> Result<(), String> {
             let _ = fs::remove_file(&paths.update_symlink);
             let _ = symlink(&paths.manager_appimage, &paths.update_symlink);
             let _ = write_manager_desktop_entry(paths);
+            if is_autostart_enabled(paths) {
+                let _ = set_autostart(paths, true);
+            }
+            if let Some(binary_path) = find_binary(&paths.install_dir) {
+                let _ = write_desktop_entry(paths, &binary_path);
+            }
             return Ok(());
         }
     }
@@ -348,6 +366,12 @@ pub fn self_install_binary(paths: &Paths) -> Result<(), String> {
     let _ = fs::remove_file(&paths.update_symlink);
     let _ = symlink(&paths.manager_bin, &paths.update_symlink);
     let _ = write_manager_desktop_entry(paths);
+    if is_autostart_enabled(paths) {
+        let _ = set_autostart(paths, true);
+    }
+    if let Some(binary_path) = find_binary(&paths.install_dir) {
+        let _ = write_desktop_entry(paths, &binary_path);
+    }
     Ok(())
 }
 
@@ -409,20 +433,20 @@ pub fn cleanup_legacy_systemd(paths: &Paths) {
 pub fn set_autostart(paths: &Paths, enable: bool) -> Result<(), String> {
     cleanup_legacy_systemd(paths);
     if enable {
-        let _ = self_install_binary(paths);
+        let exe = persistent_manager_exe(paths);
         fs::create_dir_all(&paths.autostart_dir)
             .map_err(|e| format!("Failed to create autostart dir: {e}"))?;
         let content = format!(
             "[Desktop Entry]\n\
              Name=Antigravity Manager Tray\n\
-             Comment=Background system tray and 12:00 AM auto-updater for Antigravity\n\
+             Comment=Background system tray and scheduled auto-updater for Antigravity\n\
              Exec={} --tray\n\
              Icon=system-software-update\n\
              Terminal=false\n\
              Type=Application\n\
              Categories=Utility;\n\
              X-GNOME-Autostart-enabled=true\n",
-            paths.manager_bin.display()
+            exe.display()
         );
         fs::write(&paths.autostart_file, content)
             .map_err(|e| format!("Failed to write autostart file: {e}"))?;
@@ -527,6 +551,36 @@ fn unique_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    UpToDate,
+    UpdateAvailable(String),
+    Failed(String),
+}
+
+/// Dry-run update check: discovers the latest tarball URL and compares it against .install-meta
+/// without downloading the archive.
+pub fn check_for_update(paths: &Paths) -> CheckOutcome {
+    let arch = match detect_arch() {
+        Ok(a) => a,
+        Err(e) => return CheckOutcome::Failed(e),
+    };
+    let client = match build_http_client() {
+        Ok(c) => c,
+        Err(e) => return CheckOutcome::Failed(e),
+    };
+    let url = match discover_download_url(&client, arch) {
+        Ok(u) => u,
+        Err(e) => return CheckOutcome::Failed(e),
+    };
+    if let Ok(meta) = fs::read_to_string(&paths.meta_file) {
+        if meta.trim() == url && is_installed(paths) {
+            return CheckOutcome::UpToDate;
+        }
+    }
+    CheckOutcome::UpdateAvailable(url)
+}
+
 pub fn install_or_update<F>(
     paths: &Paths,
     force: bool,
@@ -593,7 +647,6 @@ where
                         on_event(ProgressEvent::Log(format!(
                             "Antigravity is already up to date ({url})."
                         )));
-                        let _ = self_install_binary(paths);
                         return Ok(InstallOutcome::AlreadyUpToDate);
                     }
                 }
@@ -665,11 +718,6 @@ where
 
         fs::write(&paths.meta_file, format!("{source_id}\n"))
             .map_err(|e| format!("Failed to write .install-meta: {e}"))?;
-
-        // Self-install manager + symlink + desktop launcher
-        if let Err(e) = self_install_binary(paths) {
-            on_event(ProgressEvent::Log(format!("Note: self-install skipped ({e})")));
-        }
 
         let binary_path = find_binary(&paths.install_dir)
             .ok_or_else(|| "Installed binary missing after move.".to_string())?;
@@ -809,7 +857,7 @@ fn write_desktop_entry(paths: &Paths, binary_path: &Path) -> Result<(), String> 
          Name=Update Antigravity\n\
          Exec={}\n",
         binary_path.display(),
-        paths.manager_bin.display()
+        persistent_manager_exe(paths).display()
     );
     fs::write(&paths.desktop_file, content)
         .map_err(|e| format!("Failed to write desktop entry: {e}"))?;

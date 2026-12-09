@@ -6,7 +6,7 @@ mod tray;
 use chrono::Local;
 use deps::DependencyReport;
 use eframe::egui;
-use installer::{InstallOutcome, Paths, ProgressEvent};
+use installer::{CheckOutcome, InstallOutcome, Paths, ProgressEvent};
 use std::env;
 use std::process::Command;
 use std::sync::Arc;
@@ -19,12 +19,14 @@ enum AppState {
     Idle,
     Working,
     UpToDate,
+    UpdateAvailable,
     AppRunning,
     Error,
 }
 
 enum WorkerMsg {
     Event(ProgressEvent),
+    CheckDone(CheckOutcome),
     InstallDone(InstallOutcome),
     AgyDone(Result<(), String>),
     UninstallDone(Result<bool, String>),
@@ -37,6 +39,7 @@ struct ManagerApp {
     status_text: String,
     installed: bool,
     installed_version: Option<String>,
+    manager_installed: bool,
     agy_installed: bool,
     autostart_enabled: bool,
     schedule_hour: u32,
@@ -44,6 +47,8 @@ struct ManagerApp {
     wayland: bool,
     apparmor_restricted: bool,
     tray_running: bool,
+    pending_update_url: Option<String>,
+    just_finished_install: bool,
     cancel_flag: Arc<AtomicBool>,
     manager_update: Option<(String, String)>,
     manager_update_rx: Option<Receiver<Option<(String, String)>>>,
@@ -64,10 +69,10 @@ struct ManagerApp {
 impl ManagerApp {
     fn new(initial_force: bool, initial_source: Option<String>) -> Self {
         let paths = Paths::resolve();
-        let _ = installer::self_install_binary(&paths);
         let deps_report = deps::check_dependencies();
         let installed = installer::is_installed(&paths);
         let installed_version = installer::read_installed_version(&paths.install_dir);
+        let manager_installed = installer::is_manager_installed(&paths);
         let agy_installed = installer::is_agy_cli_installed(&paths);
         let autostart_enabled = installer::is_autostart_enabled(&paths);
         let schedule_hour = installer::read_schedule_hour(&paths);
@@ -94,6 +99,7 @@ impl ManagerApp {
             status_text,
             installed,
             installed_version,
+            manager_installed,
             agy_installed,
             autostart_enabled,
             schedule_hour,
@@ -101,6 +107,8 @@ impl ManagerApp {
             wayland,
             apparmor_restricted,
             tray_running,
+            pending_update_url: None,
+            just_finished_install: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             manager_update: None,
             manager_update_rx: Some(mrx),
@@ -143,9 +151,32 @@ impl ManagerApp {
     fn refresh_status(&mut self) {
         self.installed = installer::is_installed(&self.paths);
         self.installed_version = installer::read_installed_version(&self.paths.install_dir);
+        self.manager_installed = installer::is_manager_installed(&self.paths);
         self.agy_installed = installer::is_agy_cli_installed(&self.paths);
         self.autostart_enabled = installer::is_autostart_enabled(&self.paths);
         self.tray_running = installer::is_tray_running(&self.paths);
+    }
+
+    fn start_check_only(&mut self, ctx: &egui::Context) {
+        if self.state == AppState::Working {
+            return;
+        }
+        self.state = AppState::Working;
+        self.download_progress = None;
+        self.extracting = false;
+        self.pending_update_url = None;
+        self.status_text = "Checking for Antigravity updates...".to_string();
+
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let paths = self.paths.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let res = installer::check_for_update(&paths);
+            let _ = tx.send(WorkerMsg::CheckDone(res));
+            ctx_clone.request_repaint();
+        });
     }
 
     fn start_install_or_update(&mut self, ctx: &egui::Context, force: bool, source: Option<String>) {
@@ -155,6 +186,7 @@ impl ManagerApp {
         self.state = AppState::Working;
         self.download_progress = None;
         self.extracting = false;
+        self.just_finished_install = false;
         self.status_text = if !self.installed {
             "Installing Antigravity into ~/Antigravity...".to_string()
         } else if force {
@@ -242,6 +274,7 @@ impl ManagerApp {
             }
         }
 
+        let mut done_check = None;
         let mut done_install = None;
         let mut done_agy = None;
         let mut done_uninstall = None;
@@ -268,9 +301,34 @@ impl ManagerApp {
                         self.download_progress = None;
                         self.extracting = true;
                     }
+                    WorkerMsg::CheckDone(c) => done_check = Some(c),
                     WorkerMsg::InstallDone(o) => done_install = Some(o),
                     WorkerMsg::AgyDone(r) => done_agy = Some(r),
                     WorkerMsg::UninstallDone(r) => done_uninstall = Some(r),
+                }
+            }
+        }
+
+        if let Some(check) = done_check {
+            self.rx = None;
+            self.last_checked = Local::now().format("Checked %H:%M:%S").to_string();
+            match check {
+                CheckOutcome::UpToDate => {
+                    self.state = AppState::UpToDate;
+                    self.pending_update_url = None;
+                    self.status_text = "Antigravity is already up to date".to_string();
+                }
+                CheckOutcome::UpdateAvailable(url) => {
+                    self.state = AppState::UpdateAvailable;
+                    self.pending_update_url = Some(url.clone());
+                    self.status_text =
+                        "Update available — click Install Update to download".to_string();
+                    self.logs.push(format!("Update available: {url}"));
+                }
+                CheckOutcome::Failed(err) => {
+                    self.state = AppState::Error;
+                    self.status_text = format!("Check failed: {err}");
+                    self.logs.push(format!("Error: {err}"));
                 }
             }
         }
@@ -279,12 +337,14 @@ impl ManagerApp {
             self.rx = None;
             self.download_progress = None;
             self.extracting = false;
+            self.pending_update_url = None;
             self.last_checked = Local::now().format("Checked %H:%M:%S").to_string();
             self.refresh_status();
 
             match outcome {
                 InstallOutcome::Installed => {
                     self.state = AppState::UpToDate;
+                    self.just_finished_install = true;
                     self.status_text = "Antigravity installed successfully!".to_string();
                     notify::send_notification(
                         "Antigravity Installed",
@@ -295,6 +355,7 @@ impl ManagerApp {
                 }
                 InstallOutcome::Updated => {
                     self.state = AppState::UpToDate;
+                    self.just_finished_install = true;
                     self.status_text = "Antigravity updated to the latest version!".to_string();
                     notify::send_notification(
                         "Antigravity Updated",
@@ -388,12 +449,14 @@ impl eframe::App for ManagerApp {
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
 
-        // Auto-check updates on open if already installed (or if user passed --force / tarball)
+        // On startup: dry-run check if already installed; install immediately only if --force or source passed
         if !self.auto_started {
             self.auto_started = true;
-            if self.installed || self.initial_force || self.initial_source.is_some() {
+            if self.initial_force || self.initial_source.is_some() {
                 let src = self.initial_source.clone();
                 self.start_install_or_update(&ctx, self.initial_force, src);
+            } else if self.installed {
+                self.start_check_only(&ctx);
             }
         }
 
@@ -442,6 +505,11 @@ impl eframe::App for ManagerApp {
                                 "UP TO DATE",
                                 egui::Color32::from_rgb(22, 74, 52),
                                 egui::Color32::from_rgb(110, 231, 183),
+                            ),
+                            AppState::UpdateAvailable => (
+                                "UPDATE AVAILABLE",
+                                egui::Color32::from_rgb(30, 58, 110),
+                                egui::Color32::from_rgb(147, 197, 253),
                             ),
                             AppState::AppRunning => (
                                 "APP OPEN",
@@ -605,6 +673,15 @@ impl eframe::App for ManagerApp {
                                 } else {
                                     "Disabled tray autostart.".into()
                                 });
+                                if autostart
+                                    && installer::is_running_as_appimage()
+                                    && !self.manager_installed
+                                {
+                                    self.logs.push(
+                                        "Note: Autostart points to this AppImage's current path. Moving or deleting it will break autostart — click 'Integrate AppImage' to install a permanent copy in ~/.local/bin."
+                                            .into(),
+                                    );
+                                }
                             }
                             Err(e) => self.logs.push(format!("Error: {e}")),
                         }
@@ -663,6 +740,29 @@ impl eframe::App for ManagerApp {
                                     .size(11.5)
                                     .color(egui::Color32::from_rgb(110, 231, 183)),
                             );
+                        }
+
+                        if !self.manager_installed {
+                            let label = if installer::is_running_as_appimage() {
+                                "Integrate AppImage"
+                            } else {
+                                "Install Manager"
+                            };
+                            if ui
+                                .add_enabled(!is_busy, egui::Button::new(label).corner_radius(6.0))
+                                .clicked()
+                            {
+                                match installer::self_install_binary(&self.paths) {
+                                    Ok(()) => {
+                                        self.manager_installed = true;
+                                        self.logs.push(format!(
+                                            "Installed manager to {} and registered app menu entry.",
+                                            self.paths.manager_bin.display()
+                                        ));
+                                    }
+                                    Err(e) => self.logs.push(format!("Error: {e}")),
+                                }
+                            }
                         }
                     });
                 });
@@ -780,10 +880,12 @@ impl eframe::App for ManagerApp {
                 // Bottom action bar
                 ui.horizontal(|ui| {
                     let is_busy = self.state == AppState::Working;
-                    let primary_label = if self.installed {
-                        "Check & Update"
-                    } else {
+                    let primary_label = if !self.installed {
                         "Install Antigravity"
+                    } else if self.state == AppState::UpdateAvailable {
+                        "Install Update"
+                    } else {
+                        "Check for Updates"
                     };
 
                     let primary_btn =
@@ -791,7 +893,14 @@ impl eframe::App for ManagerApp {
                             .fill(egui::Color32::from_rgb(66, 108, 245))
                             .corner_radius(6.0);
                     if ui.add_enabled(!is_busy, primary_btn).clicked() {
-                        self.start_install_or_update(&ctx, false, None);
+                        if !self.installed {
+                            self.start_install_or_update(&ctx, false, None);
+                        } else if self.state == AppState::UpdateAvailable {
+                            let url = self.pending_update_url.clone();
+                            self.start_install_or_update(&ctx, false, url);
+                        } else {
+                            self.start_check_only(&ctx);
+                        }
                     }
 
                     if is_busy {
@@ -808,7 +917,17 @@ impl eframe::App for ManagerApp {
                     }
 
                     if self.installed {
-                        let launch_btn = egui::Button::new("Launch").corner_radius(6.0);
+                        let launch_btn = if self.just_finished_install {
+                            egui::Button::new(
+                                egui::RichText::new("Launch Antigravity")
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_rgb(22, 163, 74))
+                            .corner_radius(6.0)
+                        } else {
+                            egui::Button::new("Launch").corner_radius(6.0)
+                        };
                         if ui.add_enabled(!is_busy, launch_btn).clicked() {
                             match installer::launch_antigravity(&self.paths) {
                                 Ok(()) => self.logs.push("Launched Antigravity.".to_string()),
@@ -936,6 +1055,7 @@ fn print_help() {
            antigravity-manager --tray              Run background system tray (12:00 AM auto-check)\n\
            antigravity-manager --update [--force]  Run headless CLI install/update\n\
            antigravity-manager --install-agy       Install the agy CLI\n\
+           antigravity-manager --install-manager   Install AppImage/binary into ~/.local/bin & app menu\n\
            antigravity-manager --uninstall [--remove-manager]\n\
            antigravity-manager --enable-tray       Enable XDG autostart & remove legacy systemd timer\n\
            antigravity-manager --disable-tray      Disable XDG autostart & remove legacy systemd timer\n\
@@ -998,6 +1118,19 @@ fn main() -> eframe::Result<()> {
         }
         println!("Disabled tray autostart and cleaned up legacy systemd timer.");
         return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--install-manager") {
+        match installer::self_install_binary(&paths) {
+            Ok(()) => {
+                println!("Installed manager to {}", paths.manager_bin.display());
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     if args.iter().any(|a| a == "--install-agy") {

@@ -48,7 +48,11 @@ chmod +x AntigravityManager-x86_64.AppImage
 ./AntigravityManager-x86_64.AppImage
 ```
 
-When launched as an AppImage, it automatically copies itself to `~/.local/bin/antigravity-manager.AppImage` (with `antigravity-manager` and `antigravity-update` symlinks) so autostart, tray, and desktop actions keep working even if you delete the downloaded file.
+The AppImage runs portably by default without copying itself. If you want to integrate it into `~/.local/bin` (with `antigravity-manager` / `antigravity-update` symlinks and an app menu entry), click **Integrate AppImage** in the GUI or run:
+
+```bash
+./AntigravityManager-x86_64.AppImage --install-manager
+```
 
 ## Build & Install from Source
 
