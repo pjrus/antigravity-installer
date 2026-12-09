@@ -21,6 +21,7 @@ Installs or updates Google Antigravity into $INSTALL_DIR and sets up
 '$UPDATER_PATH' for one-command future updates.
 
 Options:
+  -g, --gui      Launch the graphical updater window
   -f, --force    Reinstall/update even if already on the same version or running
   -h, --help     Show this help message
 
@@ -33,6 +34,10 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    -g|--gui)
+      shift
+      exec "$BIN_DIR/antigravity-update-gui" "$@"
+      ;;
     -f|--force)
       FORCE=1
       shift
@@ -244,7 +249,7 @@ ICON_PATH="$(find_icon "$INSTALL_DIR")"
   echo ""
   echo "[Desktop Action Update]"
   echo "Name=Update Antigravity"
-  echo "Exec=bash -c '\"$UPDATER_PATH\" && command -v notify-send >/dev/null 2>&1 && notify-send \"Antigravity\" \"Antigravity is up to date.\" || (command -v notify-send >/dev/null 2>&1 && notify-send -u critical \"Antigravity Update Failed\" \"Run antigravity-update in a terminal for details.\")'"
+  echo "Exec=$BIN_DIR/antigravity-update-gui"
 } > "$DESKTOP_FILE"
 
 if command -v update-desktop-database >/dev/null 2>&1; then

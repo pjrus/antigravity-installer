@@ -1,6 +1,6 @@
 # antigravity-installer
 
-Installs Google Antigravity into `~/Antigravity` on Linux (including Fedora) without `sudo`, and sets up `antigravity-update` for one-command future updates.
+Installs Google Antigravity into `~/Antigravity` on Linux (including Fedora) without `sudo`, sets up `antigravity-update` for one-command updates, and includes a Rust (`eframe`/`egui` + `ksni` + `zbus`) GUI and system-tray updater.
 
 ## Install
 
@@ -15,31 +15,25 @@ This will:
 - Install `~/.local/bin/antigravity-update`
 - Create `~/.local/share/applications/antigravity.desktop`
 
-## Update
+## Rust GUI & System Tray Updater (with 12:00 AM Auto-Update)
+
+Build and install the Rust GUI + KDE/Linux system tray daemon:
+
+```bash
+./patch-gui-updater.sh
+```
+
+This will:
+- Compile `antigravity-updater-gui` in release mode and install it to `~/.local/bin/antigravity-update-gui`
+- Enable `antigravity-update --gui` and point the desktop launcher's right-click **Update Antigravity** action to the GUI
+- Set up XDG autostart (`~/.config/autostart/antigravity-updater-tray.desktop`) so the tray icon runs in the background on login
+- Run daily **12:00 AM** update checks from the tray daemon, sending native Linux D-Bus notifications (`org.freedesktop.Notifications`) when your screen is active and unlocked
+
+## CLI Update
 
 ```bash
 antigravity-update
-```
-
-Use `--force` to reinstall even if you are already on the latest build, or pass a local tarball/URL directly:
-
-```bash
 antigravity-update --force
+antigravity-update --gui
 antigravity-update ~/Downloads/Antigravity.tar.gz
 ```
-
-## Auto-Update at 12:00 AM (systemd user timer)
-
-Enable the daily midnight auto-update scheduler:
-
-```bash
-./setup-scheduler.sh
-```
-
-Manage the scheduler:
-
-```bash
-./setup-scheduler.sh --status   # Check timer status and logs
-./setup-scheduler.sh --disable  # Stop and remove the timer
-```
-

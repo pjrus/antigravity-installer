@@ -1,0 +1,11 @@
+[package]
+name = "antigravity-updater-gui"
+version = "0.1.0"
+edition = "2021"
+description = "Graphical and system-tray updater for Google Antigravity on Linux"
+
+[dependencies]
+chrono = "0.4"
+eframe = "0.31"
+ksni = { version = "0.3", features = ["blocking"] }
+zbus = "5"

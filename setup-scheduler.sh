@@ -106,7 +106,7 @@ if [[ -f "$DESKTOP_FILE" ]]; then
 
 [Desktop Action Update]
 Name=Update Antigravity
-Exec=bash -c '"$UPDATER_PATH" && command -v notify-send >/dev/null 2>&1 && notify-send "Antigravity" "Antigravity is up to date." || (command -v notify-send >/dev/null 2>&1 && notify-send -u critical "Antigravity Update Failed" "Run antigravity-update in a terminal for details.")'
+Exec=$BIN_DIR/antigravity-update-gui
 EOF
     if command -v update-desktop-database >/dev/null 2>&1; then
       update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
