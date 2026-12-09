@@ -110,11 +110,19 @@ pub fn is_apparmor_userns_restricted() -> bool {
 }
 
 pub fn read_no_sandbox(paths: &Paths) -> bool {
+    read_bool_setting(paths, "no_sandbox=")
+}
+
+pub fn read_wayland(paths: &Paths) -> bool {
+    read_bool_setting(paths, "wayland=")
+}
+
+fn read_bool_setting(paths: &Paths, prefix: &str) -> bool {
     let Ok(text) = fs::read_to_string(&paths.schedule_config_file) else {
         return false;
     };
     for line in text.lines() {
-        if let Some(val) = line.trim().strip_prefix("no_sandbox=") {
+        if let Some(val) = line.trim().strip_prefix(prefix) {
             return matches!(val.trim(), "true" | "1" | "yes");
         }
     }
@@ -122,26 +130,37 @@ pub fn read_no_sandbox(paths: &Paths) -> bool {
 }
 
 pub fn write_schedule_hour(paths: &Paths, hour: u32) -> Result<(), String> {
-    let no_sandbox = read_no_sandbox(paths);
-    write_manager_config(paths, hour.min(23), no_sandbox)
+    write_manager_config(paths, hour.min(23), read_no_sandbox(paths), read_wayland(paths))
 }
 
 pub fn write_no_sandbox(paths: &Paths, no_sandbox: bool) -> Result<(), String> {
-    let hour = read_schedule_hour(paths);
-    write_manager_config(paths, hour, no_sandbox)?;
+    write_manager_config(paths, read_schedule_hour(paths), no_sandbox, read_wayland(paths))?;
     if let Some(binary_path) = find_binary(&paths.install_dir) {
         write_desktop_entry(paths, &binary_path)?;
     }
     Ok(())
 }
 
-fn write_manager_config(paths: &Paths, hour: u32, no_sandbox: bool) -> Result<(), String> {
+pub fn write_wayland(paths: &Paths, wayland: bool) -> Result<(), String> {
+    write_manager_config(paths, read_schedule_hour(paths), read_no_sandbox(paths), wayland)?;
+    if let Some(binary_path) = find_binary(&paths.install_dir) {
+        write_desktop_entry(paths, &binary_path)?;
+    }
+    Ok(())
+}
+
+fn write_manager_config(
+    paths: &Paths,
+    hour: u32,
+    no_sandbox: bool,
+    wayland: bool,
+) -> Result<(), String> {
     if let Some(parent) = paths.schedule_config_file.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create config dir failed: {e}"))?;
     }
     fs::write(
         &paths.schedule_config_file,
-        format!("hour={hour}\nno_sandbox={no_sandbox}\n"),
+        format!("hour={hour}\nno_sandbox={no_sandbox}\nwayland={wayland}\n"),
     )
     .map_err(|e| format!("write schedule.conf failed: {e}"))
 }
@@ -767,16 +786,22 @@ fn write_desktop_entry(paths: &Paths, binary_path: &Path) -> Result<(), String> 
     } else {
         ""
     };
+    let wayland_flag = if read_wayland(paths) {
+        " --ozone-platform-hint=auto"
+    } else {
+        ""
+    };
 
     let content = format!(
         "[Desktop Entry]\n\
          Name=Antigravity\n\
          Comment=Google Antigravity\n\
-         Exec={}{sandbox_flag} %U\n\
+         Exec={}{sandbox_flag}{wayland_flag} %U\n\
          {icon_line}\
          Terminal=false\n\
          Type=Application\n\
          Categories=Development;IDE;\n\
+         MimeType=x-scheme-handler/antigravity;\n\
          StartupWMClass=Antigravity\n\
          Actions=Update;\n\
          \n\
@@ -794,7 +819,34 @@ fn write_desktop_entry(paths: &Paths, binary_path: &Path) -> Result<(), String> 
             .arg(&paths.app_dir)
             .output();
     }
+    if crate::deps::command_exists("xdg-mime") {
+        let _ = Command::new("xdg-mime")
+            .args([
+                "default",
+                "antigravity.desktop",
+                "x-scheme-handler/antigravity",
+            ])
+            .output();
+    }
     Ok(())
+}
+
+pub fn launch_antigravity(paths: &Paths) -> Result<(), String> {
+    let bin = find_binary(&paths.install_dir)
+        .ok_or_else(|| "Antigravity is not installed in ~/Antigravity.".to_string())?;
+    let mut cmd = Command::new(bin);
+    if read_no_sandbox(paths) {
+        cmd.arg("--no-sandbox");
+    }
+    if read_wayland(paths) {
+        cmd.arg("--ozone-platform-hint=auto");
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to launch Antigravity: {e}"))
 }
 
 pub fn install_agy_cli<F>(mut on_event: F) -> Result<(), String>

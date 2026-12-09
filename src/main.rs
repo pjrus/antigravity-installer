@@ -41,6 +41,7 @@ struct ManagerApp {
     autostart_enabled: bool,
     schedule_hour: u32,
     no_sandbox: bool,
+    wayland: bool,
     apparmor_restricted: bool,
     tray_running: bool,
     cancel_flag: Arc<AtomicBool>,
@@ -71,6 +72,7 @@ impl ManagerApp {
         let autostart_enabled = installer::is_autostart_enabled(&paths);
         let schedule_hour = installer::read_schedule_hour(&paths);
         let no_sandbox = installer::read_no_sandbox(&paths);
+        let wayland = installer::read_wayland(&paths);
         let apparmor_restricted = installer::is_apparmor_userns_restricted();
         let tray_running = installer::is_tray_running(&paths);
 
@@ -96,6 +98,7 @@ impl ManagerApp {
             autostart_enabled,
             schedule_hour,
             no_sandbox,
+            wayland,
             apparmor_restricted,
             tray_running,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -666,13 +669,29 @@ impl eframe::App for ManagerApp {
 
                 ui.add_space(6.0);
 
-                // Sandbox compatibility toggle (for Ubuntu 24.04+ / AppArmor userns restrictions)
+                // Launch compatibility toggles (Wayland + Ubuntu 24.04+ / AppArmor)
                 ui.horizontal(|ui| {
-                    let mut no_sb = self.no_sandbox;
+                    let mut wl = self.wayland;
                     if ui
-                        .checkbox(&mut no_sb, "Launch with --no-sandbox (Ubuntu 24.04+ / AppArmor fix)")
+                        .checkbox(&mut wl, "Native Wayland (--ozone-platform-hint=auto)")
                         .changed()
                     {
+                        match installer::write_wayland(&self.paths, wl) {
+                            Ok(()) => {
+                                self.wayland = wl;
+                                self.logs.push(if wl {
+                                    "Enabled --ozone-platform-hint=auto in antigravity.desktop."
+                                        .into()
+                                } else {
+                                    "Disabled Wayland ozone flag in antigravity.desktop.".into()
+                                });
+                            }
+                            Err(e) => self.logs.push(format!("Error: {e}")),
+                        }
+                    }
+
+                    let mut no_sb = self.no_sandbox;
+                    if ui.checkbox(&mut no_sb, "Use --no-sandbox").changed() {
                         match installer::write_no_sandbox(&self.paths, no_sb) {
                             Ok(()) => {
                                 self.no_sandbox = no_sb;
@@ -687,7 +706,7 @@ impl eframe::App for ManagerApp {
                     }
                     if self.apparmor_restricted && !self.no_sandbox {
                         ui.label(
-                            egui::RichText::new("(recommended on this system)")
+                            egui::RichText::new("(recommended)")
                                 .size(11.0)
                                 .color(egui::Color32::from_rgb(252, 211, 77)),
                         );
@@ -789,6 +808,14 @@ impl eframe::App for ManagerApp {
                     }
 
                     if self.installed {
+                        let launch_btn = egui::Button::new("Launch").corner_radius(6.0);
+                        if ui.add_enabled(!is_busy, launch_btn).clicked() {
+                            match installer::launch_antigravity(&self.paths) {
+                                Ok(()) => self.logs.push("Launched Antigravity.".to_string()),
+                                Err(e) => self.logs.push(format!("Error: {e}")),
+                            }
+                        }
+
                         let force_btn = egui::Button::new("Force Reinstall").corner_radius(6.0);
                         if ui.add_enabled(!is_busy, force_btn).clicked() {
                             self.start_install_or_update(&ctx, true, None);

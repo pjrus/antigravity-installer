@@ -203,6 +203,17 @@ impl ksni::Tray for AntigravityTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
+                label: "Launch Antigravity".to_string(),
+                enabled: installer::is_installed(&self.paths),
+                activate: Box::new(|this: &mut Self| {
+                    if let Err(e) = installer::launch_antigravity(&this.paths) {
+                        send_notification("Launch Failed", &e, true, false);
+                    }
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "Open Manager Window".to_string(),
                 activate: Box::new(|this: &mut Self| this.open_manager_window()),
                 ..Default::default()
