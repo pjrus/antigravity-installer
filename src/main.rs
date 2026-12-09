@@ -9,6 +9,8 @@ use eframe::egui;
 use installer::{InstallOutcome, Paths, ProgressEvent};
 use std::env;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
@@ -37,7 +39,11 @@ struct ManagerApp {
     installed_version: Option<String>,
     agy_installed: bool,
     autostart_enabled: bool,
+    schedule_hour: u32,
+    no_sandbox: bool,
+    apparmor_restricted: bool,
     tray_running: bool,
+    cancel_flag: Arc<AtomicBool>,
     manager_update: Option<(String, String)>,
     manager_update_rx: Option<Receiver<Option<(String, String)>>>,
     manual_source: String,
@@ -63,6 +69,9 @@ impl ManagerApp {
         let installed_version = installer::read_installed_version(&paths.install_dir);
         let agy_installed = installer::is_agy_cli_installed(&paths);
         let autostart_enabled = installer::is_autostart_enabled(&paths);
+        let schedule_hour = installer::read_schedule_hour(&paths);
+        let no_sandbox = installer::read_no_sandbox(&paths);
+        let apparmor_restricted = installer::is_apparmor_userns_restricted();
         let tray_running = installer::is_tray_running(&paths);
 
         let (mtx, mrx) = mpsc::channel();
@@ -85,7 +94,11 @@ impl ManagerApp {
             installed_version,
             agy_installed,
             autostart_enabled,
+            schedule_hour,
+            no_sandbox,
+            apparmor_restricted,
             tray_running,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
             manager_update: None,
             manager_update_rx: Some(mrx),
             manual_source: String::new(),
@@ -149,6 +162,8 @@ impl ManagerApp {
 
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        let cancel_clone = Arc::clone(&self.cancel_flag);
         let paths = self.paths.clone();
         let ctx_clone = ctx.clone();
 
@@ -157,6 +172,7 @@ impl ManagerApp {
                 &paths,
                 force,
                 source.as_deref(),
+                Some(&cancel_clone),
                 |ev| {
                     let _ = tx.send(WorkerMsg::Event(ev));
                     ctx_clone.request_repaint();
@@ -292,6 +308,10 @@ impl ManagerApp {
                     self.state = AppState::AppRunning;
                     self.status_text =
                         "Antigravity is running — close it or click Force Reinstall".to_string();
+                }
+                InstallOutcome::Cancelled => {
+                    self.state = AppState::Idle;
+                    self.status_text = "Download cancelled".to_string();
                 }
                 InstallOutcome::Failed(err) => {
                     self.state = AppState::Error;
@@ -573,18 +593,46 @@ impl eframe::App for ManagerApp {
                 // Quick settings & CLI strip
                 ui.horizontal(|ui| {
                     let mut autostart = self.autostart_enabled;
-                    if ui
-                        .checkbox(&mut autostart, "Autostart Tray (12:00 AM daily check)")
-                        .changed()
-                    {
+                    if ui.checkbox(&mut autostart, "Autostart Tray").changed() {
                         match installer::set_autostart(&self.paths, autostart) {
                             Ok(()) => {
                                 self.autostart_enabled = autostart;
                                 self.logs.push(if autostart {
-                                    "Enabled tray autostart on login (12:00 AM schedule).".into()
+                                    "Enabled tray autostart on login.".into()
                                 } else {
                                     "Disabled tray autostart.".into()
                                 });
+                            }
+                            Err(e) => self.logs.push(format!("Error: {e}")),
+                        }
+                    }
+
+                    ui.label(
+                        egui::RichText::new("Daily check:")
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(160, 168, 190)),
+                    );
+                    let mut selected_hour = self.schedule_hour;
+                    egui::ComboBox::from_id_salt("daily_schedule_hour")
+                        .width(88.0)
+                        .selected_text(installer::format_hour(selected_hour))
+                        .show_ui(ui, |ui| {
+                            for h in 0..24 {
+                                ui.selectable_value(
+                                    &mut selected_hour,
+                                    h,
+                                    installer::format_hour(h),
+                                );
+                            }
+                        });
+                    if selected_hour != self.schedule_hour {
+                        match installer::write_schedule_hour(&self.paths, selected_hour) {
+                            Ok(()) => {
+                                self.schedule_hour = selected_hour;
+                                self.logs.push(format!(
+                                    "Daily auto-check time set to {}.",
+                                    installer::format_hour(selected_hour)
+                                ));
                             }
                             Err(e) => self.logs.push(format!("Error: {e}")),
                         }
@@ -616,7 +664,37 @@ impl eframe::App for ManagerApp {
                     });
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
+
+                // Sandbox compatibility toggle (for Ubuntu 24.04+ / AppArmor userns restrictions)
+                ui.horizontal(|ui| {
+                    let mut no_sb = self.no_sandbox;
+                    if ui
+                        .checkbox(&mut no_sb, "Launch with --no-sandbox (Ubuntu 24.04+ / AppArmor fix)")
+                        .changed()
+                    {
+                        match installer::write_no_sandbox(&self.paths, no_sb) {
+                            Ok(()) => {
+                                self.no_sandbox = no_sb;
+                                self.logs.push(if no_sb {
+                                    "Enabled --no-sandbox in antigravity.desktop.".into()
+                                } else {
+                                    "Disabled --no-sandbox in antigravity.desktop.".into()
+                                });
+                            }
+                            Err(e) => self.logs.push(format!("Error: {e}")),
+                        }
+                    }
+                    if self.apparmor_restricted && !self.no_sandbox {
+                        ui.label(
+                            egui::RichText::new("(recommended on this system)")
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(252, 211, 77)),
+                        );
+                    }
+                });
+
+                ui.add_space(6.0);
 
                 // Collapsible manual tarball / URL fallback
                 egui::CollapsingHeader::new("Manual tarball / URL fallback")
@@ -695,6 +773,19 @@ impl eframe::App for ManagerApp {
                             .corner_radius(6.0);
                     if ui.add_enabled(!is_busy, primary_btn).clicked() {
                         self.start_install_or_update(&ctx, false, None);
+                    }
+
+                    if is_busy {
+                        let cancel_btn = egui::Button::new(
+                            egui::RichText::new("Cancel")
+                                .strong()
+                                .color(egui::Color32::from_rgb(252, 165, 165)),
+                        )
+                        .corner_radius(6.0);
+                        if ui.add(cancel_btn).clicked() {
+                            self.cancel_flag.store(true, Ordering::SeqCst);
+                            self.status_text = "Cancelling download...".to_string();
+                        }
                     }
 
                     if self.installed {
@@ -918,7 +1009,7 @@ fn main() -> eframe::Result<()> {
         .any(|a| a == "--update" || a == "--install" || a == "--cli");
 
     if cli_mode {
-        let outcome = installer::install_or_update(&paths, force, source.as_deref(), |ev| {
+        let outcome = installer::install_or_update(&paths, force, source.as_deref(), None, |ev| {
             if let ProgressEvent::Log(l) = ev {
                 println!("{l}");
             }
@@ -927,7 +1018,9 @@ fn main() -> eframe::Result<()> {
             InstallOutcome::Installed
             | InstallOutcome::Updated
             | InstallOutcome::AlreadyUpToDate => return Ok(()),
-            InstallOutcome::AppRunning | InstallOutcome::Failed(_) => std::process::exit(1),
+            InstallOutcome::AppRunning | InstallOutcome::Cancelled | InstallOutcome::Failed(_) => {
+                std::process::exit(1)
+            }
         }
     }
 

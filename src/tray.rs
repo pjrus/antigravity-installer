@@ -1,6 +1,6 @@
 use crate::installer::{self, InstallOutcome, Paths};
 use crate::notify::send_notification;
-use chrono::{Local, NaiveDate};
+use chrono::{Local, NaiveDate, Timelike};
 use ksni::blocking::TrayMethods;
 use std::fs;
 use std::process::Command;
@@ -45,7 +45,7 @@ impl AntigravityTray {
         let busy_arc = Arc::clone(&self.busy);
 
         thread::spawn(move || {
-            let outcome = installer::install_or_update(&paths, force, None, |_| {});
+            let outcome = installer::install_or_update(&paths, force, None, None, |_| {});
             let now_str = Local::now().format("%H:%M").to_string();
 
             match outcome {
@@ -83,6 +83,11 @@ impl AntigravityTray {
                         false,
                         !manual,
                     );
+                }
+                InstallOutcome::Cancelled => {
+                    if let Ok(mut s) = status_arc.lock() {
+                        *s = format!("Cancelled ({now_str})");
+                    }
                 }
                 InstallOutcome::Failed(err) => {
                     if let Ok(mut s) = status_arc.lock() {
@@ -159,9 +164,10 @@ impl ksni::Tray for AntigravityTray {
             .lock()
             .map(|s| s.clone())
             .unwrap_or_else(|_| "Ready".to_string());
+        let sched = installer::format_hour(installer::read_schedule_hour(&self.paths));
         ksni::ToolTip {
             title: "Antigravity Manager".to_string(),
-            description: format!("{status}\nDaily auto-check: 12:00 AM"),
+            description: format!("{status}\nDaily auto-check: {sched}"),
             icon_name: String::new(),
             icon_pixmap: Vec::new(),
         }
@@ -187,7 +193,10 @@ impl ksni::Tray for AntigravityTray {
             }
             .into(),
             StandardItem {
-                label: "Auto-check: Daily at 12:00 AM".to_string(),
+                label: format!(
+                    "Auto-check: Daily at {}",
+                    installer::format_hour(installer::read_schedule_hour(&self.paths))
+                ),
                 enabled: false,
                 ..Default::default()
             }
@@ -253,7 +262,8 @@ pub fn run_tray(paths: Paths) {
     }
     let _ = fs::write(&paths.tray_pid_file, std::process::id().to_string());
 
-    let status = Arc::new(Mutex::new("Idle (12:00 AM schedule active)".to_string()));
+    let sched_str = installer::format_hour(installer::read_schedule_hour(&paths));
+    let status = Arc::new(Mutex::new(format!("Idle ({sched_str} schedule active)")));
     let busy = Arc::new(AtomicBool::new(false));
 
     let tray = AntigravityTray {
@@ -270,12 +280,17 @@ pub fn run_tray(paths: Paths) {
 
     loop {
         thread::sleep(Duration::from_secs(30));
-        let today = Local::now().date_naive();
+        let now = Local::now();
+        let today = now.date_naive();
+        let target_hour = installer::read_schedule_hour(&paths);
         let last = read_last_check_date(&paths);
-        if last.map(|d| d < today).unwrap_or(true) && !busy.swap(true, Ordering::SeqCst) {
+        if now.hour() >= target_hour
+            && last.map(|d| d < today).unwrap_or(true)
+            && !busy.swap(true, Ordering::SeqCst)
+        {
             write_last_check_date(&paths, today);
-            let now_str = Local::now().format("%H:%M").to_string();
-            let outcome = installer::install_or_update(&paths, false, None, |_| {});
+            let now_str = now.format("%H:%M").to_string();
+            let outcome = installer::install_or_update(&paths, false, None, None, |_| {});
             match outcome {
                 InstallOutcome::Installed | InstallOutcome::Updated => {
                     if let Ok(mut s) = status.lock() {
@@ -283,7 +298,7 @@ pub fn run_tray(paths: Paths) {
                     }
                     send_notification(
                         "Antigravity Updated",
-                        "Antigravity was updated during your 12:00 AM check.",
+                        "Antigravity was updated during your scheduled daily check.",
                         false,
                         true,
                     );
@@ -299,11 +314,12 @@ pub fn run_tray(paths: Paths) {
                     }
                     send_notification(
                         "Antigravity Update Skipped",
-                        "Close Antigravity to apply the 12:00 AM update, or use Force Update from the tray.",
+                        "Close Antigravity to apply the scheduled update, or use Force Update from the tray.",
                         false,
                         true,
                     );
                 }
+                InstallOutcome::Cancelled => {}
                 InstallOutcome::Failed(err) => {
                     if let Ok(mut s) = status.lock() {
                         *s = format!("Auto-update failed ({now_str})");

@@ -8,11 +8,13 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tar::Archive;
 
 const DOWNLOAD_PAGE: &str = "https://antigravity.google/download";
 const AGY_CLI_INSTALL_URL: &str = "https://antigravity.google/cli/install.sh";
+const MANAGER_ICON_SVG: &str = include_str!("../packaging/antigravity-manager.svg");
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -26,7 +28,10 @@ pub struct Paths {
     pub update_symlink: PathBuf,
     pub app_symlink: PathBuf,
     pub desktop_file: PathBuf,
+    pub manager_desktop_file: PathBuf,
+    pub manager_icon_file: PathBuf,
     pub autostart_file: PathBuf,
+    pub schedule_config_file: PathBuf,
     pub meta_file: PathBuf,
     pub state_file: PathBuf,
     pub tray_pid_file: PathBuf,
@@ -47,7 +52,11 @@ impl Paths {
             update_symlink: bin_dir.join("antigravity-update"),
             app_symlink: bin_dir.join("antigravity"),
             desktop_file: app_dir.join("antigravity.desktop"),
+            manager_desktop_file: app_dir.join("antigravity-manager.desktop"),
+            manager_icon_file: home
+                .join(".local/share/icons/hicolor/scalable/apps/antigravity-manager.svg"),
             autostart_file: autostart_dir.join("antigravity-updater-tray.desktop"),
+            schedule_config_file: home.join(".config/antigravity-manager/schedule.conf"),
             meta_file: install_dir.join(".install-meta"),
             state_file: home.join(".local/state/antigravity-updater/last-auto-check"),
             tray_pid_file: home.join(".local/state/antigravity-updater/tray.pid"),
@@ -74,7 +83,76 @@ pub enum InstallOutcome {
     Updated,
     AlreadyUpToDate,
     AppRunning,
+    Cancelled,
     Failed(String),
+}
+
+pub fn read_schedule_hour(paths: &Paths) -> u32 {
+    let Ok(text) = fs::read_to_string(&paths.schedule_config_file) else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(val) = line.trim().strip_prefix("hour=") {
+            if let Ok(h) = val.trim().parse::<u32>() {
+                if h <= 23 {
+                    return h;
+                }
+            }
+        }
+    }
+    0
+}
+
+pub fn is_apparmor_userns_restricted() -> bool {
+    fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
+pub fn read_no_sandbox(paths: &Paths) -> bool {
+    let Ok(text) = fs::read_to_string(&paths.schedule_config_file) else {
+        return false;
+    };
+    for line in text.lines() {
+        if let Some(val) = line.trim().strip_prefix("no_sandbox=") {
+            return matches!(val.trim(), "true" | "1" | "yes");
+        }
+    }
+    false
+}
+
+pub fn write_schedule_hour(paths: &Paths, hour: u32) -> Result<(), String> {
+    let no_sandbox = read_no_sandbox(paths);
+    write_manager_config(paths, hour.min(23), no_sandbox)
+}
+
+pub fn write_no_sandbox(paths: &Paths, no_sandbox: bool) -> Result<(), String> {
+    let hour = read_schedule_hour(paths);
+    write_manager_config(paths, hour, no_sandbox)?;
+    if let Some(binary_path) = find_binary(&paths.install_dir) {
+        write_desktop_entry(paths, &binary_path)?;
+    }
+    Ok(())
+}
+
+fn write_manager_config(paths: &Paths, hour: u32, no_sandbox: bool) -> Result<(), String> {
+    if let Some(parent) = paths.schedule_config_file.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create config dir failed: {e}"))?;
+    }
+    fs::write(
+        &paths.schedule_config_file,
+        format!("hour={hour}\nno_sandbox={no_sandbox}\n"),
+    )
+    .map_err(|e| format!("write schedule.conf failed: {e}"))
+}
+
+pub fn format_hour(hour: u32) -> String {
+    match hour % 24 {
+        0 => "12:00 AM".to_string(),
+        1..=11 => format!("{hour}:00 AM"),
+        12 => "12:00 PM".to_string(),
+        h => format!("{}:00 PM", h - 12),
+    }
 }
 
 pub fn detect_arch() -> Result<&'static str, String> {
@@ -228,6 +306,7 @@ pub fn self_install_binary(paths: &Paths) -> Result<(), String> {
                 .map_err(|e| format!("symlink manager_bin failed: {e}"))?;
             let _ = fs::remove_file(&paths.update_symlink);
             let _ = symlink(&paths.manager_appimage, &paths.update_symlink);
+            let _ = write_manager_desktop_entry(paths);
             return Ok(());
         }
     }
@@ -249,6 +328,38 @@ pub fn self_install_binary(paths: &Paths) -> Result<(), String> {
 
     let _ = fs::remove_file(&paths.update_symlink);
     let _ = symlink(&paths.manager_bin, &paths.update_symlink);
+    let _ = write_manager_desktop_entry(paths);
+    Ok(())
+}
+
+fn write_manager_desktop_entry(paths: &Paths) -> Result<(), String> {
+    if let Some(parent) = paths.manager_icon_file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&paths.manager_icon_file, MANAGER_ICON_SVG);
+
+    fs::create_dir_all(&paths.app_dir)
+        .map_err(|e| format!("Failed to create applications dir: {e}"))?;
+    let content = format!(
+        "[Desktop Entry]\n\
+         Name=Antigravity Manager\n\
+         Comment=Install, update, and manage Google Antigravity\n\
+         Exec={}\n\
+         Icon=antigravity-manager\n\
+         Terminal=false\n\
+         Type=Application\n\
+         Categories=Development;Utility;\n\
+         StartupWMClass=antigravity-manager\n",
+        paths.manager_bin.display()
+    );
+    fs::write(&paths.manager_desktop_file, content)
+        .map_err(|e| format!("Failed to write manager desktop entry: {e}"))?;
+
+    if crate::deps::command_exists("update-desktop-database") {
+        let _ = Command::new("update-desktop-database")
+            .arg(&paths.app_dir)
+            .output();
+    }
     Ok(())
 }
 
@@ -401,6 +512,7 @@ pub fn install_or_update<F>(
     paths: &Paths,
     force: bool,
     source_override: Option<&str>,
+    cancel: Option<&AtomicBool>,
     mut on_event: F,
 ) -> InstallOutcome
 where
@@ -442,7 +554,9 @@ where
             } else {
                 on_event(ProgressEvent::Status("Downloading tarball...".into()));
                 on_event(ProgressEvent::Log(format!("Downloading: {src}")));
-                download_file(&client, src, &tarball_path, &mut on_event)?;
+                if !download_file(&client, src, &tarball_path, cancel, &mut on_event)? {
+                    return Ok(InstallOutcome::Cancelled);
+                }
                 source_id = src.to_string();
             }
         } else {
@@ -468,7 +582,9 @@ where
 
             on_event(ProgressEvent::Status("Downloading Antigravity...".into()));
             on_event(ProgressEvent::Log(format!("Downloading: {url}")));
-            download_file(&client, &url, &tarball_path, &mut on_event)?;
+            if !download_file(&client, &url, &tarball_path, cancel, &mut on_event)? {
+                return Ok(InstallOutcome::Cancelled);
+            }
             source_id = url;
         }
 
@@ -576,8 +692,9 @@ fn download_file<F>(
     client: &Client,
     url: &str,
     dest: &Path,
+    cancel: Option<&AtomicBool>,
     on_event: &mut F,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     F: FnMut(ProgressEvent),
 {
@@ -593,6 +710,10 @@ where
     let mut downloaded: u64 = 0;
 
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            on_event(ProgressEvent::Log("Download cancelled by user.".into()));
+            return Ok(false);
+        }
         let n = resp
             .read(&mut buf)
             .map_err(|e| format!("Read error during download: {e}"))?;
@@ -605,7 +726,7 @@ where
         on_event(ProgressEvent::Download { downloaded, total });
     }
     file.flush().map_err(|e| format!("Flush error: {e}"))?;
-    Ok(())
+    Ok(true)
 }
 
 fn move_dir(src: &Path, dst: &Path) -> io::Result<()> {
@@ -641,12 +762,17 @@ fn write_desktop_entry(paths: &Paths, binary_path: &Path) -> Result<(), String> 
     let icon_line = find_icon(&paths.install_dir)
         .map(|p| format!("Icon={}\n", p.display()))
         .unwrap_or_default();
+    let sandbox_flag = if read_no_sandbox(paths) {
+        " --no-sandbox"
+    } else {
+        ""
+    };
 
     let content = format!(
         "[Desktop Entry]\n\
          Name=Antigravity\n\
          Comment=Google Antigravity\n\
-         Exec={} %U\n\
+         Exec={}{sandbox_flag} %U\n\
          {icon_line}\
          Terminal=false\n\
          Type=Application\n\
@@ -775,6 +901,9 @@ where
             &paths.update_symlink,
             &paths.manager_bin,
             &paths.manager_appimage,
+            &paths.manager_desktop_file,
+            &paths.manager_icon_file,
+            &paths.schedule_config_file,
         ] {
             if f.exists() || f.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(f);
