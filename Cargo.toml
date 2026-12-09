@@ -1,6 +1,6 @@
 [package]
 name = "antigravity-manager"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 description = "Pure-Rust GUI installer, updater, and system tray daemon for Google Antigravity on Linux"
 
