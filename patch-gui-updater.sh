@@ -133,32 +133,10 @@ PYEOF
   fi
 fi
 
-# Disable legacy systemd timer if present (the tray daemon now handles 12:00 AM checks)
-if command -v systemctl >/dev/null 2>&1; then
-  systemctl --user disable --now antigravity-update.timer 2>/dev/null || true
+# Configure tray autostart, clean up legacy systemd timer, and start tray daemon
+if [[ -x "$SCRIPT_DIR/setup-scheduler.sh" ]]; then
+  "$SCRIPT_DIR/setup-scheduler.sh" --enable
 fi
-
-# Set up XDG autostart for the background tray icon
-AUTOSTART_DIR="$HOME/.config/autostart"
-AUTOSTART_FILE="$AUTOSTART_DIR/antigravity-updater-tray.desktop"
-mkdir -p "$AUTOSTART_DIR"
-cat > "$AUTOSTART_FILE" <<EOF
-[Desktop Entry]
-Name=Antigravity Updater Tray
-Comment=Background system tray and 12:00 AM auto-updater for Antigravity
-Exec=$GUI_PATH --tray
-Icon=system-software-update
-Terminal=false
-Type=Application
-Categories=Utility;
-X-GNOME-Autostart-enabled=true
-EOF
-echo "Installed tray autostart: $AUTOSTART_FILE"
-
-# Start or restart the tray icon in the background
-pkill -f "$GUI_PATH --tray" 2>/dev/null || true
-nohup "$GUI_PATH" --tray >/dev/null 2>&1 &
-echo "Started background tray icon ($GUI_PATH --tray)"
 
 echo ""
 echo "Rust GUI + Tray updater ready! Launch options:"

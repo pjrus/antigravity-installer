@@ -2,17 +2,18 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUST_CRATE_DIR="$SCRIPT_DIR/antigravity-updater-gui"
 BIN_DIR="$HOME/.local/bin"
-APP_DIR="$HOME/.local/share/applications"
 UPDATER_PATH="$BIN_DIR/antigravity-update"
-RUNNER_PATH="$BIN_DIR/antigravity-scheduled-update"
-DESKTOP_FILE="$APP_DIR/antigravity.desktop"
+GUI_PATH="$BIN_DIR/antigravity-update-gui"
+AUTOSTART_DIR="$HOME/.config/autostart"
+AUTOSTART_FILE="$AUTOSTART_DIR/antigravity-updater-tray.desktop"
+STATE_FILE="$HOME/.local/state/antigravity-updater/last-auto-check"
+
 SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
-SERVICE_NAME="antigravity-update.service"
-TIMER_NAME="antigravity-update.timer"
-SERVICE_FILE="$SYSTEMD_USER_DIR/$SERVICE_NAME"
-TIMER_FILE="$SYSTEMD_USER_DIR/$TIMER_NAME"
-INSTALL_DIR="${ANTIGRAVITY_DIR:-$HOME/Antigravity}"
+LEGACY_TIMER="antigravity-update.timer"
+LEGACY_SERVICE="antigravity-update.service"
+LEGACY_RUNNER="$BIN_DIR/antigravity-scheduled-update"
 
 ACTION="enable"
 
@@ -20,15 +21,14 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Sets up a systemd user timer on Linux (Fedora) to automatically run
-antigravity-update every day at 12:00 AM (midnight), sends a desktop
-notification when the screen is active, and adds a right-click
-"Update Antigravity" action to the desktop launcher.
+Manages the Antigravity Updater tray daemon (with built-in 12:00 AM
+auto-update and native Linux notifications) and cleans up any legacy
+systemd user timer.
 
 Options:
-  --enable    Install and enable the 12:00 AM auto-update timer (default)
-  --disable   Stop, disable, and remove the auto-update timer and service
-  --status    Show current timer status and recent update logs
+  --enable    Install autostart, remove legacy systemd timer, and start tray (default)
+  --disable   Stop tray daemon, remove autostart, and remove legacy systemd timer
+  --status    Show tray daemon, autostart, last auto-check, and legacy timer status
   -h, --help  Show this help message
 EOF
 }
@@ -59,29 +59,60 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if ! command -v systemctl >/dev/null 2>&1; then
-  echo "Error: systemctl not found. This scheduler requires systemd." >&2
-  exit 1
-fi
+cleanup_legacy_systemd() {
+  local removed=0
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl --user is-enabled "$LEGACY_TIMER" >/dev/null 2>&1 || \
+       systemctl --user is-active "$LEGACY_TIMER" >/dev/null 2>&1; then
+      systemctl --user disable --now "$LEGACY_TIMER" >/dev/null 2>&1 || true
+      removed=1
+    fi
+  fi
+
+  for f in "$SYSTEMD_USER_DIR/$LEGACY_TIMER" "$SYSTEMD_USER_DIR/$LEGACY_SERVICE" "$LEGACY_RUNNER"; do
+    if [[ -e "$f" ]]; then
+      rm -f "$f"
+      removed=1
+    fi
+  done
+
+  if [[ "$removed" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    echo "Removed legacy systemd timer/service ($LEGACY_TIMER)."
+  fi
+}
 
 case "$ACTION" in
   status)
-    systemctl --user status "$TIMER_NAME" "$SERVICE_NAME" --no-pager || true
-    echo ""
-    echo "Recent logs:"
-    journalctl --user -u "$SERVICE_NAME" -n 20 --no-pager || true
+    echo "Tray binary:   $([[ -x "$GUI_PATH" ]] && echo "installed ($GUI_PATH)" || echo "missing")"
+    if pgrep -af "$GUI_PATH --tray" >/dev/null 2>&1; then
+      echo "Tray process:  running"
+    else
+      echo "Tray process:  stopped"
+    fi
+    echo "Autostart:     $([[ -f "$AUTOSTART_FILE" ]] && echo "enabled ($AUTOSTART_FILE)" || echo "disabled")"
+    if [[ -f "$STATE_FILE" ]]; then
+      echo "Last 12 AM run: $(cat "$STATE_FILE")"
+    else
+      echo "Last 12 AM run: none recorded yet"
+    fi
+    if [[ -e "$SYSTEMD_USER_DIR/$LEGACY_TIMER" ]]; then
+      echo "Legacy timer:  present ($SYSTEMD_USER_DIR/$LEGACY_TIMER)"
+    else
+      echo "Legacy timer:  none"
+    fi
     exit 0
     ;;
   disable)
-    systemctl --user disable --now "$TIMER_NAME" 2>/dev/null || true
-    rm -f "$TIMER_FILE" "$SERVICE_FILE" "$RUNNER_PATH"
-    systemctl --user daemon-reload
-    echo "Removed $TIMER_NAME, $SERVICE_NAME, and $RUNNER_PATH."
+    pkill -f "$GUI_PATH --tray" 2>/dev/null || true
+    rm -f "$AUTOSTART_FILE"
+    cleanup_legacy_systemd
+    echo "Stopped tray daemon and removed autostart."
     exit 0
     ;;
 esac
 
-# Ensure antigravity-update is installed in ~/.local/bin
+# Ensure antigravity-update is installed
 if [[ ! -x "$UPDATER_PATH" ]]; then
   if [[ -f "$SCRIPT_DIR/install-antigravity.sh" ]]; then
     mkdir -p "$BIN_DIR"
@@ -94,126 +125,39 @@ if [[ ! -x "$UPDATER_PATH" ]]; then
   fi
 fi
 
-# Add right-click "Update Antigravity" action to existing desktop entry if present
-if [[ -f "$DESKTOP_FILE" ]]; then
-  if ! grep -q '^\[Desktop Action Update\]' "$DESKTOP_FILE"; then
-    if grep -q '^Actions=' "$DESKTOP_FILE"; then
-      sed -i 's/^Actions=\(.*\)$/Actions=\1Update;/' "$DESKTOP_FILE"
-    else
-      printf 'Actions=Update;\n' >> "$DESKTOP_FILE"
-    fi
-    cat >> "$DESKTOP_FILE" <<EOF
-
-[Desktop Action Update]
-Name=Update Antigravity
-Exec=$BIN_DIR/antigravity-update-gui
-EOF
-    if command -v update-desktop-database >/dev/null 2>&1; then
-      update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
-    fi
-    echo "Added right-click 'Update Antigravity' action to $DESKTOP_FILE"
+# Ensure Rust GUI + tray binary is installed
+if [[ ! -x "$GUI_PATH" ]]; then
+  if [[ -f "$RUST_CRATE_DIR/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+    echo "Building Rust GUI + tray binary..."
+    cargo build --release --manifest-path "$RUST_CRATE_DIR/Cargo.toml"
+    mkdir -p "$BIN_DIR"
+    cp "$RUST_CRATE_DIR/target/release/antigravity-updater-gui" "$GUI_PATH"
+    chmod +x "$GUI_PATH"
+  else
+    echo "Error: $GUI_PATH not found. Run patch-gui-updater.sh first." >&2
+    exit 1
   fi
 fi
 
-mkdir -p "$BIN_DIR" "$SYSTEMD_USER_DIR"
+cleanup_legacy_systemd
 
-# Create wrapper script for scheduled runs with screen-active desktop notifications
-cat > "$RUNNER_PATH" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-
-INSTALL_DIR="\${ANTIGRAVITY_DIR:-$INSTALL_DIR}"
-UPDATER_PATH="$UPDATER_PATH"
-
-is_screen_active() {
-  command -v notify-send >/dev/null 2>&1 || return 1
-
-  # Check systemd-logind graphical session state if available
-  if command -v loginctl >/dev/null 2>&1; then
-    local sid active locked
-    for sid in \$(loginctl list-sessions --no-legend 2>/dev/null | awk -v u="\$USER" '\$3 == u {print \$1}'); do
-      active="\$(loginctl show-session "\$sid" -p Active --value 2>/dev/null || true)"
-      locked="\$(loginctl show-session "\$sid" -p LockedHint --value 2>/dev/null || true)"
-      if [[ "\$active" == "yes" && "\$locked" != "yes" ]]; then
-        return 0
-      fi
-    done
-  fi
-
-  # Fallback: check freedesktop ScreenSaver D-Bus interface (KDE/GNOME)
-  if command -v gdbus >/dev/null 2>&1; then
-    local ss
-    ss="\$(gdbus call --session --dest org.freedesktop.ScreenSaver --object-path /ScreenSaver --method org.freedesktop.ScreenSaver.GetActive 2>/dev/null || true)"
-    if [[ "\$ss" == *"(false,)"* ]]; then
-      return 0
-    fi
-  fi
-
-  return 1
-}
-
-notify_if_active() {
-  local urgency="\$1"
-  local title="\$2"
-  local body="\$3"
-  if is_screen_active; then
-    notify-send -u "\$urgency" -a "Antigravity" "\$title" "\$body" || true
-  fi
-}
-
-if pgrep -f "\$INSTALL_DIR/" >/dev/null 2>&1; then
-  echo "Antigravity is running; skipping scheduled update."
-  notify_if_active "normal" "Antigravity Update Skipped" "Close Antigravity to apply the scheduled update, or right-click its icon → Update Antigravity."
-  exit 0
-fi
-
-if output="\$("\$UPDATER_PATH" 2>&1)"; then
-  printf '%s\n' "\$output"
-  if [[ "\$output" != *"already up to date"* ]]; then
-    notify_if_active "normal" "Antigravity Updated" "Antigravity has been updated to the latest version."
-  fi
-else
-  status=\$?
-  printf '%s\n' "\$output" >&2
-  notify_if_active "critical" "Antigravity Update Failed" "Check logs with: journalctl --user -u antigravity-update.service"
-  exit "\$status"
-fi
+mkdir -p "$AUTOSTART_DIR"
+cat > "$AUTOSTART_FILE" <<EOF
+[Desktop Entry]
+Name=Antigravity Updater Tray
+Comment=Background system tray and 12:00 AM auto-updater for Antigravity
+Exec=$GUI_PATH --tray
+Icon=system-software-update
+Terminal=false
+Type=Application
+Categories=Utility;
+X-GNOME-Autostart-enabled=true
 EOF
-chmod +x "$RUNNER_PATH"
+echo "Installed tray autostart: $AUTOSTART_FILE"
 
-cat > "$SERVICE_FILE" <<EOF
-[Unit]
-Description=Update Google Antigravity in ~/Antigravity
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=$RUNNER_PATH
-EOF
-
-cat > "$TIMER_FILE" <<EOF
-[Unit]
-Description=Daily 12:00 AM Google Antigravity auto-update
-
-[Timer]
-OnCalendar=*-*-* 00:00:00
-Persistent=true
-RandomizedDelaySec=120
-
-[Install]
-WantedBy=timers.target
-EOF
-
-systemctl --user daemon-reload
-systemctl --user enable --now "$TIMER_NAME"
-
-echo ""
-echo "Scheduled daily auto-update at 12:00 AM:"
-echo "  Runner:  $RUNNER_PATH"
-echo "  Service: $SERVICE_FILE"
-echo "  Timer:   $TIMER_FILE"
+pkill -f "$GUI_PATH --tray" 2>/dev/null || true
+nohup "$GUI_PATH" --tray >/dev/null 2>&1 &
+echo "Started background tray icon ($GUI_PATH --tray)"
 echo ""
 echo "Check status anytime with:"
 echo "  $(basename "$0") --status"
-echo "  systemctl --user list-timers $TIMER_NAME"

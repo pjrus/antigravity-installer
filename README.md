@@ -29,6 +29,14 @@ This will:
 - Set up XDG autostart (`~/.config/autostart/antigravity-updater-tray.desktop`) so the tray icon runs in the background on login
 - Run daily **12:00 AM** update checks from the tray daemon, sending native Linux D-Bus notifications (`org.freedesktop.Notifications`) when your screen is active and unlocked
 
+Manage the tray scheduler anytime with:
+
+```bash
+./setup-scheduler.sh --status   # Check tray process, autostart, and last 12 AM run
+./setup-scheduler.sh --disable  # Stop tray, remove autostart, and clean up legacy systemd timer
+./setup-scheduler.sh --enable   # Re-enable autostart and start tray
+```
+
 ## CLI Update
 
 ```bash
