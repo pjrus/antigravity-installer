@@ -320,20 +320,21 @@ fn line_color(line: &str) -> egui::Color32 {
 }
 
 impl eframe::App for UpdaterApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.apply_theme(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.apply_theme(&ctx);
 
         if !self.started_initial {
             self.started_initial = true;
             let args = self.initial_args.clone();
-            self.start_update(ctx, args);
+            self.start_update(&ctx, args);
         }
 
         self.poll_worker();
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(18.0))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(18.0))
+            .show(ui, |ui| {
                 // Header row
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
@@ -473,12 +474,12 @@ impl eframe::App for UpdaterApp {
                             .fill(egui::Color32::from_rgb(66, 108, 245))
                             .corner_radius(6.0);
                     if ui.add_enabled(!is_busy, check_btn).clicked() {
-                        self.start_update(ctx, Vec::new());
+                        self.start_update(&ctx, Vec::new());
                     }
 
                     let force_btn = egui::Button::new("Force Update").corner_radius(6.0);
                     if ui.add_enabled(!is_busy, force_btn).clicked() {
-                        self.start_update(ctx, vec!["--force".to_string()]);
+                        self.start_update(&ctx, vec!["--force".to_string()]);
                     }
 
                     let copy_btn = egui::Button::new("Copy Logs").corner_radius(6.0);
@@ -510,7 +511,7 @@ impl eframe::App for UpdaterApp {
             });
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         self.kill_child();
     }
 }
