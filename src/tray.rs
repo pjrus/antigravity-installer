@@ -220,7 +220,10 @@ impl ksni::Tray for AntigravityTray {
             MenuItem::Separator,
             StandardItem {
                 label: "Quit".to_string(),
-                activate: Box::new(|_| std::process::exit(0)),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = fs::remove_file(&this.paths.tray_pid_file);
+                    std::process::exit(0);
+                }),
                 ..Default::default()
             }
             .into(),
@@ -241,6 +244,15 @@ fn write_last_check_date(paths: &Paths, date: NaiveDate) {
 }
 
 pub fn run_tray(paths: Paths) {
+    if installer::is_tray_running(&paths) {
+        eprintln!("Antigravity Manager tray is already running.");
+        return;
+    }
+    if let Some(parent) = paths.tray_pid_file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&paths.tray_pid_file, std::process::id().to_string());
+
     let status = Arc::new(Mutex::new("Idle (12:00 AM schedule active)".to_string()));
     let busy = Arc::new(AtomicBool::new(false));
 

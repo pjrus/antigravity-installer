@@ -37,6 +37,10 @@ struct ManagerApp {
     installed_version: Option<String>,
     agy_installed: bool,
     autostart_enabled: bool,
+    tray_running: bool,
+    manager_update: Option<(String, String)>,
+    manager_update_rx: Option<Receiver<Option<(String, String)>>>,
+    manual_source: String,
     last_checked: String,
     download_progress: Option<(u64, Option<u64>)>,
     extracting: bool,
@@ -59,6 +63,12 @@ impl ManagerApp {
         let installed_version = installer::read_installed_version(&paths.install_dir);
         let agy_installed = installer::is_agy_cli_installed(&paths);
         let autostart_enabled = installer::is_autostart_enabled(&paths);
+        let tray_running = installer::is_tray_running(&paths);
+
+        let (mtx, mrx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = mtx.send(installer::check_latest_manager_release());
+        });
 
         let status_text = if installed {
             "Ready to check for updates".to_string()
@@ -75,6 +85,10 @@ impl ManagerApp {
             installed_version,
             agy_installed,
             autostart_enabled,
+            tray_running,
+            manager_update: None,
+            manager_update_rx: Some(mrx),
+            manual_source: String::new(),
             last_checked: "Not checked yet".to_string(),
             download_progress: None,
             extracting: false,
@@ -115,6 +129,7 @@ impl ManagerApp {
         self.installed_version = installer::read_installed_version(&self.paths.install_dir);
         self.agy_installed = installer::is_agy_cli_installed(&self.paths);
         self.autostart_enabled = installer::is_autostart_enabled(&self.paths);
+        self.tray_running = installer::is_tray_running(&self.paths);
     }
 
     fn start_install_or_update(&mut self, ctx: &egui::Context, force: bool, source: Option<String>) {
@@ -201,6 +216,13 @@ impl ManagerApp {
     }
 
     fn poll_worker(&mut self) {
+        if let Some(rx) = &self.manager_update_rx {
+            if let Ok(found) = rx.try_recv() {
+                self.manager_update = found;
+                self.manager_update_rx = None;
+            }
+        }
+
         let mut done_install = None;
         let mut done_agy = None;
         let mut done_uninstall = None;
@@ -427,6 +449,36 @@ impl eframe::App for ManagerApp {
 
                 ui.add_space(10.0);
 
+                // New Antigravity Manager release notice (non-intrusive link only)
+                if let Some((ref tag, ref url)) = self.manager_update {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(26, 36, 68))
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgb(66, 108, 245),
+                        ))
+                        .corner_radius(8.0)
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "New Antigravity Manager {tag} is available"
+                                    ))
+                                    .size(12.0)
+                                    .color(egui::Color32::from_rgb(190, 212, 255)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.hyperlink_to("Open Releases ↗", url);
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
                 // Missing distro dependencies warning banner
                 if !self.deps_report.missing.is_empty() {
                     egui::Frame::new()
@@ -566,6 +618,33 @@ impl eframe::App for ManagerApp {
 
                 ui.add_space(8.0);
 
+                // Collapsible manual tarball / URL fallback
+                egui::CollapsingHeader::new("Manual tarball / URL fallback")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let is_busy = self.state == AppState::Working;
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.manual_source)
+                                    .hint_text("Path to Antigravity.tar.gz or https://...")
+                                    .desired_width(ui.available_width() - 135.0),
+                            );
+                            let can_run = !is_busy && !self.manual_source.trim().is_empty();
+                            if ui
+                                .add_enabled(
+                                    can_run,
+                                    egui::Button::new("Install Source").corner_radius(6.0),
+                                )
+                                .clicked()
+                            {
+                                let src = self.manual_source.trim().to_string();
+                                self.start_install_or_update(&ctx, true, Some(src));
+                            }
+                        });
+                    });
+
+                ui.add_space(8.0);
+
                 // Live log output card
                 let avail_height = (ui.available_height() - 48.0).max(100.0);
                 egui::Frame::new()
@@ -635,12 +714,19 @@ impl eframe::App for ManagerApp {
                         }
                     }
 
-                    let tray_btn = egui::Button::new("Start Tray").corner_radius(6.0);
-                    if ui.add(tray_btn).clicked() {
+                    let tray_label = if self.tray_running {
+                        "Tray Running ✓"
+                    } else {
+                        "Start Tray"
+                    };
+                    let tray_btn = egui::Button::new(tray_label).corner_radius(6.0);
+                    if ui.add_enabled(!self.tray_running, tray_btn).clicked() {
                         let exe = installer::persistent_manager_exe(&self.paths);
-                        let _ = Command::new(exe).arg("--tray").spawn();
-                        self.logs
-                            .push("Started system tray icon in background.".to_string());
+                        if Command::new(exe).arg("--tray").spawn().is_ok() {
+                            self.tray_running = true;
+                            self.logs
+                                .push("Started system tray icon in background.".to_string());
+                        }
                     }
 
                     let copy_btn = egui::Button::new("Copy Logs").corner_radius(6.0);

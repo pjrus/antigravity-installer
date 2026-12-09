@@ -29,6 +29,7 @@ pub struct Paths {
     pub autostart_file: PathBuf,
     pub meta_file: PathBuf,
     pub state_file: PathBuf,
+    pub tray_pid_file: PathBuf,
 }
 
 impl Paths {
@@ -49,6 +50,7 @@ impl Paths {
             autostart_file: autostart_dir.join("antigravity-updater-tray.desktop"),
             meta_file: install_dir.join(".install-meta"),
             state_file: home.join(".local/state/antigravity-updater/last-auto-check"),
+            tray_pid_file: home.join(".local/state/antigravity-updater/tray.pid"),
             home,
             install_dir,
             bin_dir,
@@ -127,6 +129,56 @@ pub fn read_installed_version(install_dir: &Path) -> Option<String> {
         }
     }
     None
+}
+
+pub fn is_tray_running(paths: &Paths) -> bool {
+    let Ok(pid_str) = fs::read_to_string(&paths.tray_pid_file) else {
+        return false;
+    };
+    let pid = pid_str.trim();
+    if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let cmdline_path = PathBuf::from("/proc").join(pid).join("cmdline");
+    let Ok(bytes) = fs::read(cmdline_path) else {
+        return false;
+    };
+    let cmd = String::from_utf8_lossy(&bytes);
+    cmd.contains("--tray") && (cmd.contains("antigravity-manager") || cmd.contains("Antigravity"))
+}
+
+pub fn check_latest_manager_release() -> Option<(String, String)> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(6))
+        .connect_timeout(Duration::from_secs(4))
+        .user_agent("antigravity-manager/0.2")
+        .build()
+        .ok()?;
+    let body = client
+        .get("https://api.github.com/repos/pjrus/antigravity-installer/releases/latest")
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.text())
+        .ok()?;
+
+    let re = Regex::new(r#""tag_name"\s*:\s*"v?([0-9]+\.[0-9]+\.[0-9]+)""#).ok()?;
+    let latest = re.captures(&body)?.get(1)?.as_str().to_string();
+    let current = env!("CARGO_PKG_VERSION");
+
+    if parse_semver(&latest) > parse_semver(current) {
+        let url = format!("https://github.com/pjrus/antigravity-installer/releases/tag/v{latest}");
+        Some((format!("v{latest}"), url))
+    } else {
+        None
+    }
+}
+
+fn parse_semver(v: &str) -> (u32, u32, u32) {
+    let mut parts = v.trim_start_matches('v').split('.');
+    let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (major, minor, patch)
 }
 
 pub fn is_installed(paths: &Paths) -> bool {
