@@ -296,6 +296,7 @@ pub fn check_latest_manager_release() -> Option<ManagerRelease> {
 pub fn self_update_appimage<F>(
     paths: &Paths,
     download_url: &str,
+    restart_other_tray: bool,
     cancel: Option<&AtomicBool>,
     mut on_event: F,
 ) -> Result<PathBuf, String>
@@ -363,8 +364,8 @@ where
         }
     }
 
-    // Restart background tray daemon if it was running
-    if is_tray_running(paths) {
+    // Restart background tray daemon if requested and running (skip when called from inside tray itself)
+    if restart_other_tray && is_tray_running(paths) {
         let _ = Command::new("pkill")
             .args(["-f", "antigravity-manager.*--tray"])
             .output();

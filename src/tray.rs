@@ -237,6 +237,61 @@ impl ksni::Tray for AntigravityTray {
                 ..Default::default()
             }
             .into(),
+            StandardItem {
+                label: "Update Manager AppImage".to_string(),
+                visible: installer::is_running_as_appimage(),
+                activate: Box::new(|this: &mut Self| {
+                    let paths = this.paths.clone();
+                    thread::spawn(move || match installer::check_latest_manager_release() {
+                        Some(rel) => match rel.appimage_url {
+                            Some(url) => {
+                                match installer::self_update_appimage(
+                                    &paths,
+                                    &url,
+                                    false,
+                                    None,
+                                    |_| {},
+                                ) {
+                                    Ok(new_exe) => {
+                                        send_notification(
+                                            "Antigravity Manager Updated",
+                                            &format!(
+                                                "Updated to {} — restarting tray...",
+                                                rel.tag
+                                            ),
+                                            false,
+                                            false,
+                                        );
+                                        let _ = fs::remove_file(&paths.tray_pid_file);
+                                        let _ = Command::new(&new_exe).arg("--tray").spawn();
+                                        std::process::exit(0);
+                                    }
+                                    Err(e) => send_notification(
+                                        "Manager Update Failed",
+                                        &e,
+                                        true,
+                                        false,
+                                    ),
+                                }
+                            }
+                            None => send_notification(
+                                "Antigravity Manager",
+                                &format!("Release {} has no AppImage asset yet.", rel.tag),
+                                false,
+                                false,
+                            ),
+                        },
+                        None => send_notification(
+                            "Antigravity Manager",
+                            "Antigravity Manager is already up to date.",
+                            false,
+                            false,
+                        ),
+                    });
+                }),
+                ..Default::default()
+            }
+            .into(),
             MenuItem::Separator,
             StandardItem {
                 label: "Quit".to_string(),

@@ -29,7 +29,7 @@ enum WorkerMsg {
     Event(ProgressEvent),
     CheckDone(CheckOutcome),
     InstallDone(InstallOutcome),
-    ManagerUpdateDone(Result<PathBuf, String>),
+    ManagerUpdateDone(Result<Option<PathBuf>, String>),
     AgyDone(Result<(), String>),
     UninstallDone(Result<bool, String>),
 }
@@ -225,7 +225,7 @@ impl ManagerApp {
         });
     }
 
-    fn start_manager_self_update(&mut self, ctx: &egui::Context, url: String) {
+    fn start_manager_self_update(&mut self, ctx: &egui::Context, known_url: Option<String>) {
         if self.state == AppState::Working {
             return;
         }
@@ -233,7 +233,11 @@ impl ManagerApp {
         self.download_progress = None;
         self.extracting = false;
         self.cancel_flag.store(false, Ordering::SeqCst);
-        self.status_text = "Updating Antigravity Manager AppImage...".to_string();
+        self.status_text = if known_url.is_some() {
+            "Updating Antigravity Manager AppImage...".to_string()
+        } else {
+            "Checking GitHub Releases for Antigravity Manager update...".to_string()
+        };
 
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -242,15 +246,50 @@ impl ManagerApp {
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
+            let url = match known_url {
+                Some(u) => u,
+                None => match installer::check_latest_manager_release() {
+                    Some(rel) => match rel.appimage_url {
+                        Some(u) => {
+                            let _ = tx.send(WorkerMsg::Event(ProgressEvent::Log(format!(
+                                "Found newer Antigravity Manager {}",
+                                rel.tag
+                            ))));
+                            ctx_clone.request_repaint();
+                            u
+                        }
+                        None => {
+                            let _ = tx.send(WorkerMsg::ManagerUpdateDone(Err(format!(
+                                "Release {} has no AppImage asset yet.",
+                                rel.tag
+                            ))));
+                            ctx_clone.request_repaint();
+                            return;
+                        }
+                    },
+                    None => {
+                        let _ = tx.send(WorkerMsg::Event(ProgressEvent::Log(format!(
+                            "Antigravity Manager v{} is already up to date.",
+                            env!("CARGO_PKG_VERSION")
+                        ))));
+                        let _ = tx.send(WorkerMsg::ManagerUpdateDone(Ok(None)));
+                        ctx_clone.request_repaint();
+                        return;
+                    }
+                },
+            };
+
             let res = installer::self_update_appimage(
                 &paths,
                 &url,
+                true,
                 Some(&cancel_clone),
                 |ev| {
                     let _ = tx.send(WorkerMsg::Event(ev));
                     ctx_clone.request_repaint();
                 },
-            );
+            )
+            .map(Some);
             let _ = tx.send(WorkerMsg::ManagerUpdateDone(res));
             ctx_clone.request_repaint();
         });
@@ -304,7 +343,7 @@ impl ManagerApp {
         });
     }
 
-    fn poll_worker(&mut self) {
+    fn poll_worker(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.manager_update_rx {
             if let Ok(found) = rx.try_recv() {
                 self.manager_update = found;
@@ -430,18 +469,27 @@ impl ManagerApp {
             self.download_progress = None;
             self.extracting = false;
             match res {
-                Ok(exe_path) => {
+                Ok(Some(exe_path)) => {
                     self.state = AppState::UpToDate;
-                    self.updated_manager_exe = Some(exe_path);
                     self.manager_update = None;
-                    self.status_text =
-                        "Antigravity Manager updated! Click Restart Manager to launch it."
-                            .to_string();
+                    self.status_text = "Antigravity Manager updated — restarting...".to_string();
                     notify::send_notification(
                         "Antigravity Manager Updated",
-                        "Restart Antigravity Manager to use the new version.",
+                        "Restarting Antigravity Manager...",
                         false,
                         false,
+                    );
+                    if Command::new(&exe_path).spawn().is_ok() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        self.updated_manager_exe = Some(exe_path);
+                    }
+                }
+                Ok(None) => {
+                    self.state = AppState::UpToDate;
+                    self.status_text = format!(
+                        "Antigravity Manager v{} is already up to date",
+                        env!("CARGO_PKG_VERSION")
                     );
                 }
                 Err(e) if e == "Cancelled" => {
@@ -531,7 +579,7 @@ impl eframe::App for ManagerApp {
             }
         }
 
-        self.poll_worker();
+        self.poll_worker(&ctx);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(18.0))
@@ -691,7 +739,7 @@ impl eframe::App for ManagerApp {
                                                 if ui.add_enabled(!is_busy, upd_btn).clicked() {
                                                     self.start_manager_self_update(
                                                         &ctx,
-                                                        asset_url.clone(),
+                                                        Some(asset_url.clone()),
                                                     );
                                                 }
                                             }
@@ -881,6 +929,27 @@ impl eframe::App for ManagerApp {
                                     .size(11.5)
                                     .color(egui::Color32::from_rgb(110, 231, 183)),
                             );
+                        }
+
+                        if installer::is_running_as_appimage() && self.updated_manager_exe.is_none()
+                        {
+                            let mgr_label = match &self.manager_update {
+                                Some(rel) => format!("Update Manager ({})", rel.tag),
+                                None => "Update Manager".to_string(),
+                            };
+                            if ui
+                                .add_enabled(
+                                    !is_busy,
+                                    egui::Button::new(mgr_label).corner_radius(6.0),
+                                )
+                                .clicked()
+                            {
+                                let known = self
+                                    .manager_update
+                                    .as_ref()
+                                    .and_then(|r| r.appimage_url.clone());
+                                self.start_manager_self_update(&ctx, known);
+                            }
                         }
 
                         if !self.manager_installed {
@@ -1197,6 +1266,7 @@ fn print_help() {
            antigravity-manager --update [--force]  Run headless CLI install/update\n\
            antigravity-manager --install-agy       Install the agy CLI\n\
            antigravity-manager --install-manager   Install AppImage/binary into ~/.local/bin & app menu\n\
+           antigravity-manager --update-manager    Update the running AppImage internally from GitHub Releases\n\
            antigravity-manager --uninstall [--remove-manager]\n\
            antigravity-manager --enable-tray       Enable XDG autostart & remove legacy systemd timer\n\
            antigravity-manager --disable-tray      Disable XDG autostart & remove legacy systemd timer\n\
@@ -1270,6 +1340,39 @@ fn main() -> eframe::Result<()> {
             Err(e) => {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
+            }
+        }
+    }
+
+    if args.iter().any(|a| a == "--update-manager") {
+        if !installer::is_running_as_appimage() {
+            eprintln!("Not running as an AppImage. Update compiled builds with:\n  {SOURCE_UPDATE_CMD}");
+            std::process::exit(1);
+        }
+        match installer::check_latest_manager_release() {
+            Some(rel) => match rel.appimage_url {
+                Some(url) => match installer::self_update_appimage(&paths, &url, true, None, |ev| {
+                    if let ProgressEvent::Log(l) = ev {
+                        println!("{l}");
+                    }
+                }) {
+                    Ok(p) => {
+                        println!("Updated Antigravity Manager AppImage to {} at {}", rel.tag, p.display());
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                None => {
+                    eprintln!("Release {} does not have an AppImage asset yet.", rel.tag);
+                    std::process::exit(1);
+                }
+            },
+            None => {
+                println!("Antigravity Manager v{} is already up to date.", env!("CARGO_PKG_VERSION"));
+                return Ok(());
             }
         }
     }
