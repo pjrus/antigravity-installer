@@ -1378,6 +1378,51 @@ fn download_file<F>(
 where
     F: FnMut(ProgressEvent),
 {
+    const MAX_ATTEMPTS: usize = 3;
+    let mut last_err = String::new();
+
+    for attempt in 1..=MAX_ATTEMPTS {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            on_event(ProgressEvent::Log("Download cancelled by user.".into()));
+            return Ok(false);
+        }
+        match download_file_once(client, url, dest, cancel, on_event) {
+            Ok(done) => return Ok(done),
+            Err(err) => {
+                last_err = err;
+                let _ = fs::remove_file(dest);
+                if attempt < MAX_ATTEMPTS {
+                    let wait_secs = (attempt * 2) as u64;
+                    on_event(ProgressEvent::Log(format!(
+                        "Attempt {attempt}/{MAX_ATTEMPTS} failed ({last_err}). Retrying in {wait_secs}s..."
+                    )));
+                    for _ in 0..(wait_secs * 4) {
+                        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                            on_event(ProgressEvent::Log("Download cancelled by user.".into()));
+                            return Ok(false);
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "Download failed after {MAX_ATTEMPTS} attempts: {last_err}"
+    ))
+}
+
+fn download_file_once<F>(
+    client: &Client,
+    url: &str,
+    dest: &Path,
+    cancel: Option<&AtomicBool>,
+    on_event: &mut F,
+) -> Result<bool, String>
+where
+    F: FnMut(ProgressEvent),
+{
     let mut resp = client
         .get(url)
         .send()
@@ -1489,6 +1534,76 @@ fn write_desktop_entry(paths: &Paths, binary_path: &Path) -> Result<(), String> 
             .output();
     }
     Ok(())
+}
+
+pub fn repair_integration(paths: &Paths) -> Result<(), String> {
+    let binary_path = find_binary(&paths.install_dir)
+        .ok_or_else(|| "Antigravity is not installed in ~/Antigravity.".to_string())?;
+    fs::create_dir_all(&paths.bin_dir).map_err(|e| format!("create bin_dir failed: {e}"))?;
+    let _ = fs::remove_file(&paths.app_symlink);
+    symlink(&binary_path, &paths.app_symlink)
+        .map_err(|e| format!("Failed to recreate antigravity symlink: {e}"))?;
+    write_desktop_entry(paths, &binary_path)?;
+    if is_manager_installed(paths) && !is_externally_integrated(paths) {
+        let _ = write_manager_desktop_entry(paths);
+    }
+    Ok(())
+}
+
+pub fn format_status_summary(paths: &Paths, deps_report: &crate::deps::DependencyReport) -> String {
+    let installed = is_installed(paths);
+    let version = read_installed_version(&paths.install_dir);
+    let app_running = is_antigravity_running(&paths.install_dir);
+    let tray_running = is_tray_running(paths);
+    let autostart = is_autostart_enabled(paths);
+    let auto_check = read_auto_check(paths);
+    let hour = read_schedule_hour(paths);
+    let wayland = read_wayland(paths);
+    let no_sandbox = read_no_sandbox(paths);
+
+    let missing = if deps_report.missing.is_empty() {
+        "none".to_string()
+    } else {
+        deps_report
+            .missing
+            .iter()
+            .map(|m| m.package.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let sched = if auto_check {
+        format!("enabled ({})", format_hour(hour))
+    } else {
+        "paused".to_string()
+    };
+
+    format!(
+        "Antigravity Manager Status\n\
+         - Manager version: v{}\n\
+         - Running as AppImage: {} (externally integrated: {})\n\
+         - Distro: {}\n\
+         - glibc: {}\n\
+         - Antigravity installed: {} ({})\n\
+         - Antigravity running: {}\n\
+         - Tray running: {} (autostart: {}, daily check: {})\n\
+         - Flags: wayland={}, no_sandbox={}\n\
+         - Missing deps: {}",
+        env!("CARGO_PKG_VERSION"),
+        is_running_as_appimage(),
+        is_externally_integrated(paths),
+        deps_report.distro.pretty_name,
+        deps_report.glibc_version.as_deref().unwrap_or("unknown"),
+        installed,
+        version.as_deref().unwrap_or("unknown"),
+        app_running,
+        tray_running,
+        autostart,
+        sched,
+        wayland,
+        no_sandbox,
+        missing,
+    )
 }
 
 pub fn launch_antigravity(paths: &Paths) -> Result<(), String> {

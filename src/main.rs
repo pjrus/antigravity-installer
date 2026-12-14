@@ -396,45 +396,7 @@ impl ManagerApp {
     }
 
     fn format_diagnostics(&self) -> String {
-        let missing = if self.deps_report.missing.is_empty() {
-            "none".to_string()
-        } else {
-            self.deps_report
-                .missing
-                .iter()
-                .map(|m| m.package.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        format!(
-            "Antigravity Manager Diagnostics\n\
-             - Manager version: v{}\n\
-             - Running as AppImage: {} (externally integrated: {})\n\
-             - Distro: {}\n\
-             - glibc: {}\n\
-             - Antigravity installed: {} ({})\n\
-             - Antigravity running: {}\n\
-             - Tray running: {} (autostart: {}, daily check: {})\n\
-             - Flags: wayland={}, no_sandbox={}\n\
-             - Missing deps: {}",
-            env!("CARGO_PKG_VERSION"),
-            installer::is_running_as_appimage(),
-            installer::is_externally_integrated(&self.paths),
-            self.deps_report.distro.pretty_name,
-            self.deps_report
-                .glibc_version
-                .as_deref()
-                .unwrap_or("unknown"),
-            self.installed,
-            self.installed_version.as_deref().unwrap_or("unknown"),
-            self.app_running,
-            self.tray_running,
-            self.autostart_enabled,
-            installer::format_hour(self.schedule_hour),
-            self.wayland,
-            self.no_sandbox,
-            missing,
-        )
+        installer::format_status_summary(&self.paths, &self.deps_report)
     }
 
     fn start_agy_install(&mut self, ctx: &egui::Context) {
@@ -1259,6 +1221,25 @@ impl eframe::App for ManagerApp {
                                 let _ = Command::new("xdg-open").arg(&self.paths.log_file).spawn();
                             }
                             if ui
+                                .add_enabled(
+                                    self.installed && self.state != AppState::Working,
+                                    egui::Button::new("Repair Shortcuts & Icon").corner_radius(6.0),
+                                )
+                                .clicked()
+                            {
+                                match installer::repair_integration(&self.paths) {
+                                    Ok(()) => {
+                                        self.logs.push(
+                                            "Repaired desktop entry, symlink, antigravity:// handler, and hicolor icon."
+                                                .to_string(),
+                                        );
+                                        self.status_text =
+                                            "Repaired shortcuts & icon successfully".to_string();
+                                    }
+                                    Err(e) => self.logs.push(format!("Error: {e}")),
+                                }
+                            }
+                            if ui
                                 .add(egui::Button::new("Copy Diagnostics").corner_radius(6.0))
                                 .clicked()
                             {
@@ -1510,6 +1491,8 @@ fn print_help() {
            antigravity-manager --enable-tray       Enable XDG autostart & remove legacy systemd timer\n\
            antigravity-manager --disable-tray      Disable XDG autostart & remove legacy systemd timer\n\
            antigravity-manager --check-deps        Check native Linux distro dependencies\n\
+           antigravity-manager --status            Print full manager, Antigravity, tray & dependency status\n\
+           antigravity-manager --repair            Repair desktop entry, symlink, icon & antigravity:// handler\n\
            antigravity-manager [TARBALL_OR_URL]    Install/update from a local .tar.gz or URL"
     );
 }
@@ -1526,6 +1509,27 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--tray") {
         tray::run_tray(paths);
         return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--status") {
+        let report = deps::check_dependencies();
+        println!("{}", installer::format_status_summary(&paths, &report));
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--repair") {
+        match installer::repair_integration(&paths) {
+            Ok(()) => {
+                println!(
+                    "Repaired desktop entry, symlink, antigravity:// handler, and hicolor icon."
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     if args.iter().any(|a| a == "--check-deps") {
