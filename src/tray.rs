@@ -54,7 +54,19 @@ impl AntigravityTray {
         let busy_arc = Arc::clone(&self.busy);
 
         thread::spawn(move || {
-            let outcome = installer::install_or_update(&paths, force, None, None, |_| {});
+            installer::append_tray_log(
+                &paths,
+                if force {
+                    "Tray: starting forced Antigravity update"
+                } else {
+                    "Tray: checking for Antigravity updates"
+                },
+            );
+            let outcome = installer::install_or_update(&paths, force, None, None, |ev| {
+                if let installer::ProgressEvent::Log(msg) = ev {
+                    installer::append_tray_log(&paths, &msg);
+                }
+            });
             let now_str = Local::now().format("%H:%M").to_string();
 
             match outcome {
@@ -173,10 +185,17 @@ impl ksni::Tray for AntigravityTray {
             .lock()
             .map(|s| s.clone())
             .unwrap_or_else(|_| "Ready".to_string());
-        let sched = installer::format_hour(installer::read_schedule_hour(&self.paths));
+        let sched_desc = if installer::read_auto_check(&self.paths) {
+            format!(
+                "Daily auto-check: {}",
+                installer::format_hour(installer::read_schedule_hour(&self.paths))
+            )
+        } else {
+            "Daily auto-check: Paused".to_string()
+        };
         ksni::ToolTip {
             title: "Antigravity Manager".to_string(),
-            description: format!("{status}\nDaily auto-check: {sched}"),
+            description: format!("{status}\n{sched_desc}"),
             icon_name: String::new(),
             icon_pixmap: Vec::new(),
         }
@@ -202,10 +221,14 @@ impl ksni::Tray for AntigravityTray {
             }
             .into(),
             StandardItem {
-                label: format!(
-                    "Auto-check: Daily at {}",
-                    installer::format_hour(installer::read_schedule_hour(&self.paths))
-                ),
+                label: if installer::read_auto_check(&self.paths) {
+                    format!(
+                        "Auto-check: Daily at {}",
+                        installer::format_hour(installer::read_schedule_hour(&self.paths))
+                    )
+                } else {
+                    "Auto-check: Paused".to_string()
+                },
                 enabled: false,
                 ..Default::default()
             }
@@ -266,6 +289,7 @@ impl ksni::Tray for AntigravityTray {
                                 match installer::self_update_appimage(
                                     &paths,
                                     &url,
+                                    rel.checksum_url.as_deref(),
                                     false,
                                     None,
                                     |_| {},
@@ -364,6 +388,9 @@ pub fn run_tray(paths: Paths) {
 
     loop {
         thread::sleep(Duration::from_secs(30));
+        if !installer::read_auto_check(&paths) {
+            continue;
+        }
         let now = Local::now();
         let today = now.date_naive();
         let target_hour = installer::read_schedule_hour(&paths);
@@ -374,7 +401,12 @@ pub fn run_tray(paths: Paths) {
         {
             write_last_check_date(&paths, today);
             let now_str = now.format("%H:%M").to_string();
-            let outcome = installer::install_or_update(&paths, false, None, None, |_| {});
+            installer::append_tray_log(&paths, "Scheduled daily check started");
+            let outcome = installer::install_or_update(&paths, false, None, None, |ev| {
+                if let installer::ProgressEvent::Log(msg) = ev {
+                    installer::append_tray_log(&paths, &msg);
+                }
+            });
             match outcome {
                 InstallOutcome::Installed | InstallOutcome::Updated => {
                     if let Ok(mut s) = status.lock() {
@@ -410,6 +442,14 @@ pub fn run_tray(paths: Paths) {
                     }
                     send_notification("Antigravity Auto-Update Failed", &err, true, true);
                 }
+            }
+            if let Some(rel) = installer::check_latest_manager_release() {
+                send_notification(
+                    &format!("Antigravity Manager {} Available", rel.tag),
+                    "Open Antigravity Manager or use 'Update Manager AppImage' from the tray.",
+                    false,
+                    true,
+                );
             }
             busy.store(false, Ordering::SeqCst);
         }

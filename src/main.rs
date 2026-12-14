@@ -50,6 +50,7 @@ struct ManagerApp {
     manager_installed: bool,
     agy_installed: bool,
     autostart_enabled: bool,
+    auto_check_enabled: bool,
     schedule_hour: u32,
     no_sandbox: bool,
     wayland: bool,
@@ -66,6 +67,7 @@ struct ManagerApp {
     manual_source: String,
     last_checked: String,
     download_progress: Option<(u64, Option<u64>)>,
+    download_started: Option<Instant>,
     extracting: bool,
     logs: Vec<String>,
     rx: Option<Receiver<WorkerMsg>>,
@@ -91,6 +93,7 @@ impl ManagerApp {
         let manager_installed = installer::is_manager_installed(&paths);
         let agy_installed = installer::is_agy_cli_installed(&paths);
         let autostart_enabled = installer::is_autostart_enabled(&paths);
+        let auto_check_enabled = installer::read_auto_check(&paths);
         let schedule_hour = installer::read_schedule_hour(&paths);
         let no_sandbox = installer::read_no_sandbox(&paths);
         let wayland = installer::read_wayland(&paths);
@@ -120,6 +123,7 @@ impl ManagerApp {
             manager_installed,
             agy_installed,
             autostart_enabled,
+            auto_check_enabled,
             schedule_hour,
             no_sandbox,
             wayland,
@@ -136,6 +140,7 @@ impl ManagerApp {
             manual_source: String::new(),
             last_checked: "Not checked yet".to_string(),
             download_progress: None,
+            download_started: None,
             extracting: false,
             logs: Vec::new(),
             rx: None,
@@ -269,7 +274,58 @@ impl ManagerApp {
         });
     }
 
-    fn start_manager_self_update(&mut self, ctx: &egui::Context, known_url: Option<String>) {
+    fn start_close_and_update(&mut self, ctx: &egui::Context) {
+        if self.state == AppState::Working {
+            return;
+        }
+        self.state = AppState::Working;
+        self.download_progress = None;
+        self.extracting = false;
+        self.just_finished_install = false;
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        self.status_text = "Closing Antigravity gracefully...".to_string();
+        self.logs
+            .push("Sending SIGTERM to Antigravity and waiting for clean exit...".to_string());
+
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let paths = self.paths.clone();
+        let cancel_clone = Arc::clone(&self.cancel_flag);
+        let pending_url = self.pending_update_url.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            if let Err(e) = installer::close_antigravity_gracefully(&paths.install_dir, 5) {
+                let _ = tx.send(WorkerMsg::Event(ProgressEvent::Log(format!("Error: {e}"))));
+                let _ = tx.send(WorkerMsg::InstallDone(InstallOutcome::Failed(e)));
+                ctx_clone.request_repaint();
+                return;
+            }
+            let _ = tx.send(WorkerMsg::Event(ProgressEvent::Log(
+                "Antigravity closed cleanly. Starting update...".into(),
+            )));
+            ctx_clone.request_repaint();
+
+            let outcome = installer::install_or_update(
+                &paths,
+                false,
+                pending_url.as_deref(),
+                Some(&cancel_clone),
+                |ev| {
+                    let _ = tx.send(WorkerMsg::Event(ev));
+                    ctx_clone.request_repaint();
+                },
+            );
+            let _ = tx.send(WorkerMsg::InstallDone(outcome));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_manager_self_update(
+        &mut self,
+        ctx: &egui::Context,
+        known_release: Option<ManagerRelease>,
+    ) {
         if self.state == AppState::Working {
             return;
         }
@@ -277,7 +333,7 @@ impl ManagerApp {
         self.download_progress = None;
         self.extracting = false;
         self.cancel_flag.store(false, Ordering::SeqCst);
-        self.status_text = if known_url.is_some() {
+        self.status_text = if known_release.is_some() {
             "Updating Antigravity Manager AppImage...".to_string()
         } else {
             "Checking GitHub Releases for Antigravity Manager update...".to_string()
@@ -290,27 +346,17 @@ impl ManagerApp {
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
-            let url = match known_url {
-                Some(u) => u,
+            let rel = match known_release {
+                Some(r) => r,
                 None => match installer::check_latest_manager_release() {
-                    Some(rel) => match rel.appimage_url {
-                        Some(u) => {
-                            let _ = tx.send(WorkerMsg::Event(ProgressEvent::Log(format!(
-                                "Found newer Antigravity Manager {}",
-                                rel.tag
-                            ))));
-                            ctx_clone.request_repaint();
-                            u
-                        }
-                        None => {
-                            let _ = tx.send(WorkerMsg::ManagerUpdateDone(Err(format!(
-                                "Release {} has no AppImage asset yet.",
-                                rel.tag
-                            ))));
-                            ctx_clone.request_repaint();
-                            return;
-                        }
-                    },
+                    Some(r) => {
+                        let _ = tx.send(WorkerMsg::Event(ProgressEvent::Log(format!(
+                            "Found newer Antigravity Manager {}",
+                            r.tag
+                        ))));
+                        ctx_clone.request_repaint();
+                        r
+                    }
                     None => {
                         let _ = tx.send(WorkerMsg::Event(ProgressEvent::Log(format!(
                             "Antigravity Manager v{} is already up to date.",
@@ -323,9 +369,19 @@ impl ManagerApp {
                 },
             };
 
+            let Some(url) = rel.appimage_url else {
+                let _ = tx.send(WorkerMsg::ManagerUpdateDone(Err(format!(
+                    "Release {} has no AppImage asset yet.",
+                    rel.tag
+                ))));
+                ctx_clone.request_repaint();
+                return;
+            };
+
             let res = installer::self_update_appimage(
                 &paths,
                 &url,
+                rel.checksum_url.as_deref(),
                 true,
                 Some(&cancel_clone),
                 |ev| {
@@ -337,6 +393,48 @@ impl ManagerApp {
             let _ = tx.send(WorkerMsg::ManagerUpdateDone(res));
             ctx_clone.request_repaint();
         });
+    }
+
+    fn format_diagnostics(&self) -> String {
+        let missing = if self.deps_report.missing.is_empty() {
+            "none".to_string()
+        } else {
+            self.deps_report
+                .missing
+                .iter()
+                .map(|m| m.package.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "Antigravity Manager Diagnostics\n\
+             - Manager version: v{}\n\
+             - Running as AppImage: {} (externally integrated: {})\n\
+             - Distro: {}\n\
+             - glibc: {}\n\
+             - Antigravity installed: {} ({})\n\
+             - Antigravity running: {}\n\
+             - Tray running: {} (autostart: {}, daily check: {})\n\
+             - Flags: wayland={}, no_sandbox={}\n\
+             - Missing deps: {}",
+            env!("CARGO_PKG_VERSION"),
+            installer::is_running_as_appimage(),
+            installer::is_externally_integrated(&self.paths),
+            self.deps_report.distro.pretty_name,
+            self.deps_report
+                .glibc_version
+                .as_deref()
+                .unwrap_or("unknown"),
+            self.installed,
+            self.installed_version.as_deref().unwrap_or("unknown"),
+            self.app_running,
+            self.tray_running,
+            self.autostart_enabled,
+            installer::format_hour(self.schedule_hour),
+            self.wayland,
+            self.no_sandbox,
+            missing,
+        )
     }
 
     fn start_agy_install(&mut self, ctx: &egui::Context) {
@@ -409,18 +507,33 @@ impl ManagerApp {
                     WorkerMsg::Event(ProgressEvent::Download { downloaded, total }) => {
                         self.extracting = false;
                         self.download_progress = Some((downloaded, total));
+                        let started = *self.download_started.get_or_insert_with(Instant::now);
+                        let elapsed = started.elapsed().as_secs_f64().max(0.1);
                         let mb = downloaded as f64 / (1024.0 * 1024.0);
+                        let speed = mb / elapsed;
                         if let Some(tot) = total {
                             let tot_mb = tot as f64 / (1024.0 * 1024.0);
                             let pct = ((downloaded as f64 / tot.max(1) as f64) * 100.0).min(100.0);
-                            self.status_text =
-                                format!("Downloading {mb:.1} / {tot_mb:.1} MB ({pct:.0}%)");
+                            let eta_str = if speed > 0.01 && tot > downloaded {
+                                let rem_secs = ((tot - downloaded) as f64 / (1024.0 * 1024.0) / speed) as u64;
+                                if rem_secs >= 60 {
+                                    format!(" • ~{}m {}s left", rem_secs / 60, rem_secs % 60)
+                                } else {
+                                    format!(" • ~{rem_secs}s left")
+                                }
+                            } else {
+                                String::new()
+                            };
+                            self.status_text = format!(
+                                "Downloading {mb:.1} / {tot_mb:.1} MB ({pct:.0}%) • {speed:.1} MB/s{eta_str}"
+                            );
                         } else {
-                            self.status_text = format!("Downloading {mb:.1} MB...");
+                            self.status_text = format!("Downloading {mb:.1} MB • {speed:.1} MB/s");
                         }
                     }
                     WorkerMsg::Event(ProgressEvent::Extracting) => {
                         self.download_progress = None;
+                        self.download_started = None;
                         self.extracting = true;
                     }
                     WorkerMsg::CheckDone(c) => done_check = Some(c),
@@ -459,6 +572,7 @@ impl ManagerApp {
         if let Some(outcome) = done_install {
             self.rx = None;
             self.download_progress = None;
+            self.download_started = None;
             self.extracting = false;
             self.pending_update_url = None;
             self.last_checked = Local::now().format("Checked %H:%M:%S").to_string();
@@ -515,6 +629,7 @@ impl ManagerApp {
         if let Some(res) = done_mgr_update {
             self.rx = None;
             self.download_progress = None;
+            self.download_started = None;
             self.extracting = false;
             match res {
                 Ok(Some(exe_path)) => {
@@ -792,7 +907,7 @@ impl eframe::App for ManagerApp {
                                     |ui| {
                                         ui.hyperlink_to("Releases ↗", &rel.release_url);
                                         if is_appimage {
-                                            if let Some(ref asset_url) = rel.appimage_url {
+                                            if rel.appimage_url.is_some() {
                                                 let upd_btn = egui::Button::new(
                                                     egui::RichText::new("Update Manager").strong(),
                                                 )
@@ -801,7 +916,7 @@ impl eframe::App for ManagerApp {
                                                 if ui.add_enabled(!is_busy, upd_btn).clicked() {
                                                     self.start_manager_self_update(
                                                         &ctx,
-                                                        Some(asset_url.clone()),
+                                                        Some(rel.clone()),
                                                     );
                                                 }
                                             }
@@ -938,24 +1053,38 @@ impl eframe::App for ManagerApp {
                         }
                     }
 
-                    ui.label(
-                        egui::RichText::new("Daily check:")
-                            .size(12.0)
-                            .color(egui::Color32::from_rgb(160, 168, 190)),
-                    );
-                    let mut selected_hour = self.schedule_hour;
-                    egui::ComboBox::from_id_salt("daily_schedule_hour")
-                        .width(88.0)
-                        .selected_text(installer::format_hour(selected_hour))
-                        .show_ui(ui, |ui| {
-                            for h in 0..24 {
-                                ui.selectable_value(
-                                    &mut selected_hour,
-                                    h,
-                                    installer::format_hour(h),
-                                );
+                    let mut auto_chk = self.auto_check_enabled;
+                    if ui.checkbox(&mut auto_chk, "Daily check:").changed() {
+                        match installer::write_auto_check(&self.paths, auto_chk) {
+                            Ok(()) => {
+                                self.auto_check_enabled = auto_chk;
+                                self.logs.push(if auto_chk {
+                                    format!(
+                                        "Enabled daily auto-check at {}.",
+                                        installer::format_hour(self.schedule_hour)
+                                    )
+                                } else {
+                                    "Paused daily automatic update checks.".into()
+                                });
                             }
-                        });
+                            Err(e) => self.logs.push(format!("Error: {e}")),
+                        }
+                    }
+                    let mut selected_hour = self.schedule_hour;
+                    ui.add_enabled_ui(self.auto_check_enabled, |ui| {
+                        egui::ComboBox::from_id_salt("daily_schedule_hour")
+                            .width(88.0)
+                            .selected_text(installer::format_hour(selected_hour))
+                            .show_ui(ui, |ui| {
+                                for h in 0..24 {
+                                    ui.selectable_value(
+                                        &mut selected_hour,
+                                        h,
+                                        installer::format_hour(h),
+                                    );
+                                }
+                            });
+                    });
                     if selected_hour != self.schedule_hour {
                         match installer::write_schedule_hour(&self.paths, selected_hour) {
                             Ok(()) => {
@@ -1006,10 +1135,7 @@ impl eframe::App for ManagerApp {
                                 )
                                 .clicked()
                             {
-                                let known = self
-                                    .manager_update
-                                    .as_ref()
-                                    .and_then(|r| r.appimage_url.clone());
+                                let known = self.manager_update.clone();
                                 self.start_manager_self_update(&ctx, known);
                             }
                         }
@@ -1087,8 +1213,8 @@ impl eframe::App for ManagerApp {
 
                 ui.add_space(6.0);
 
-                // Collapsible manual tarball / URL fallback
-                egui::CollapsingHeader::new("Manual tarball / URL fallback")
+                // Collapsible tools & manual tarball / URL fallback
+                egui::CollapsingHeader::new("Advanced Tools & Manual Fallback")
                     .default_open(false)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1108,6 +1234,38 @@ impl eframe::App for ManagerApp {
                             {
                                 let src = self.manual_source.trim().to_string();
                                 self.start_install_or_update(&ctx, true, Some(src));
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    self.paths.install_dir.exists(),
+                                    egui::Button::new("Open ~/Antigravity").corner_radius(6.0),
+                                )
+                                .clicked()
+                            {
+                                let _ = Command::new("xdg-open")
+                                    .arg(&self.paths.install_dir)
+                                    .spawn();
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.paths.log_file.is_file(),
+                                    egui::Button::new("Open Tray Log").corner_radius(6.0),
+                                )
+                                .clicked()
+                            {
+                                let _ = Command::new("xdg-open").arg(&self.paths.log_file).spawn();
+                            }
+                            if ui
+                                .add(egui::Button::new("Copy Diagnostics").corner_radius(6.0))
+                                .clicked()
+                            {
+                                let diag = self.format_diagnostics();
+                                ctx.copy_text(diag);
+                                self.logs
+                                    .push("Copied system diagnostics to clipboard.".to_string());
                             }
                         });
                     });
@@ -1212,6 +1370,17 @@ impl eframe::App for ManagerApp {
                                     self.logs.push("Launched Antigravity.".to_string());
                                 }
                                 Err(e) => self.logs.push(format!("Note: {e}")),
+                            }
+                        }
+
+                        if self.app_running {
+                            let close_upd_btn = egui::Button::new(
+                                egui::RichText::new("Close & Update")
+                                    .color(egui::Color32::from_rgb(252, 211, 77)),
+                            )
+                            .corner_radius(6.0);
+                            if ui.add_enabled(!is_busy, close_upd_btn).clicked() {
+                                self.start_close_and_update(&ctx);
                             }
                         }
 
@@ -1421,11 +1590,18 @@ fn main() -> eframe::Result<()> {
         }
         match installer::check_latest_manager_release() {
             Some(rel) => match rel.appimage_url {
-                Some(url) => match installer::self_update_appimage(&paths, &url, true, None, |ev| {
-                    if let ProgressEvent::Log(l) = ev {
-                        println!("{l}");
-                    }
-                }) {
+                Some(url) => match installer::self_update_appimage(
+                    &paths,
+                    &url,
+                    rel.checksum_url.as_deref(),
+                    true,
+                    None,
+                    |ev| {
+                        if let ProgressEvent::Log(l) = ev {
+                            println!("{l}");
+                        }
+                    },
+                ) {
                     Ok(p) => {
                         println!("Updated Antigravity Manager AppImage to {} at {}", rel.tag, p.display());
                         return Ok(());

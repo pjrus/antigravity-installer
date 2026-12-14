@@ -1,6 +1,7 @@
 use flate2::read::GzDecoder;
 use regex::Regex;
 use reqwest::blocking::Client;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
@@ -37,6 +38,7 @@ pub struct Paths {
     pub schedule_config_file: PathBuf,
     pub meta_file: PathBuf,
     pub state_file: PathBuf,
+    pub log_file: PathBuf,
     pub tray_pid_file: PathBuf,
     pub gui_pid_file: PathBuf,
     pub op_lock_file: PathBuf,
@@ -66,6 +68,7 @@ impl Paths {
             schedule_config_file: home.join(".config/antigravity-manager/schedule.conf"),
             meta_file: install_dir.join(".install-meta"),
             state_file: home.join(".local/state/antigravity-updater/last-auto-check"),
+            log_file: home.join(".local/state/antigravity-updater/updater.log"),
             tray_pid_file: home.join(".local/state/antigravity-updater/tray.pid"),
             gui_pid_file: home.join(".local/state/antigravity-updater/gui.pid"),
             op_lock_file: home.join(".local/state/antigravity-updater/op.lock"),
@@ -94,6 +97,24 @@ pub enum InstallOutcome {
     AppRunning,
     Cancelled,
     Failed(String),
+}
+
+pub fn append_tray_log(paths: &Paths, line: &str) {
+    if let Some(parent) = paths.log_file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let mut lines: Vec<String> = fs::read_to_string(&paths.log_file)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect();
+    lines.push(format!("[{stamp}] {line}"));
+    if lines.len() > 200 {
+        let excess = lines.len() - 200;
+        lines.drain(0..excess);
+    }
+    let _ = fs::write(&paths.log_file, lines.join("\n") + "\n");
 }
 
 pub fn read_schedule_hour(paths: &Paths) -> u32 {
@@ -138,12 +159,46 @@ fn read_bool_setting(paths: &Paths, prefix: &str) -> bool {
     false
 }
 
+pub fn read_auto_check(paths: &Paths) -> bool {
+    let Ok(text) = fs::read_to_string(&paths.schedule_config_file) else {
+        return true;
+    };
+    for line in text.lines() {
+        if let Some(val) = line.trim().strip_prefix("auto_check=") {
+            return matches!(val.trim(), "true" | "1" | "yes");
+        }
+    }
+    true
+}
+
 pub fn write_schedule_hour(paths: &Paths, hour: u32) -> Result<(), String> {
-    write_manager_config(paths, hour.min(23), read_no_sandbox(paths), read_wayland(paths))
+    write_manager_config(
+        paths,
+        hour.min(23),
+        read_auto_check(paths),
+        read_no_sandbox(paths),
+        read_wayland(paths),
+    )
+}
+
+pub fn write_auto_check(paths: &Paths, auto_check: bool) -> Result<(), String> {
+    write_manager_config(
+        paths,
+        read_schedule_hour(paths),
+        auto_check,
+        read_no_sandbox(paths),
+        read_wayland(paths),
+    )
 }
 
 pub fn write_no_sandbox(paths: &Paths, no_sandbox: bool) -> Result<(), String> {
-    write_manager_config(paths, read_schedule_hour(paths), no_sandbox, read_wayland(paths))?;
+    write_manager_config(
+        paths,
+        read_schedule_hour(paths),
+        read_auto_check(paths),
+        no_sandbox,
+        read_wayland(paths),
+    )?;
     if let Some(binary_path) = find_binary(&paths.install_dir) {
         write_desktop_entry(paths, &binary_path)?;
     }
@@ -151,7 +206,13 @@ pub fn write_no_sandbox(paths: &Paths, no_sandbox: bool) -> Result<(), String> {
 }
 
 pub fn write_wayland(paths: &Paths, wayland: bool) -> Result<(), String> {
-    write_manager_config(paths, read_schedule_hour(paths), read_no_sandbox(paths), wayland)?;
+    write_manager_config(
+        paths,
+        read_schedule_hour(paths),
+        read_auto_check(paths),
+        read_no_sandbox(paths),
+        wayland,
+    )?;
     if let Some(binary_path) = find_binary(&paths.install_dir) {
         write_desktop_entry(paths, &binary_path)?;
     }
@@ -161,6 +222,7 @@ pub fn write_wayland(paths: &Paths, wayland: bool) -> Result<(), String> {
 fn write_manager_config(
     paths: &Paths,
     hour: u32,
+    auto_check: bool,
     no_sandbox: bool,
     wayland: bool,
 ) -> Result<(), String> {
@@ -169,7 +231,7 @@ fn write_manager_config(
     }
     fs::write(
         &paths.schedule_config_file,
-        format!("hour={hour}\nno_sandbox={no_sandbox}\nwayland={wayland}\n"),
+        format!("hour={hour}\nauto_check={auto_check}\nno_sandbox={no_sandbox}\nwayland={wayland}\n"),
     )
     .map_err(|e| format!("write schedule.conf failed: {e}"))
 }
@@ -191,12 +253,13 @@ pub fn detect_arch() -> Result<&'static str, String> {
     }
 }
 
-/// Pure-Rust /proc scan to check if any process is running from ~/Antigravity.
-pub fn is_antigravity_running(install_dir: &Path) -> bool {
+/// Pure-Rust /proc scan to collect PIDs running from ~/Antigravity.
+fn find_antigravity_pids(install_dir: &Path) -> Vec<String> {
     let prefix = format!("{}/", install_dir.display());
     let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
+        return Vec::new();
     };
+    let mut pids = Vec::new();
 
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -207,19 +270,47 @@ pub fn is_antigravity_running(install_dir: &Path) -> bool {
             continue;
         }
         let pid_path = entry.path();
-        if let Ok(exe) = fs::read_link(pid_path.join("exe")) {
-            if exe.to_string_lossy().starts_with(&prefix) {
-                return true;
-            }
-        }
-        if let Ok(cmdline) = fs::read(pid_path.join("cmdline")) {
-            let cmd = String::from_utf8_lossy(&cmdline);
-            if cmd.contains(&prefix) {
-                return true;
-            }
+        let matched_exe = fs::read_link(pid_path.join("exe"))
+            .map(|exe| exe.to_string_lossy().starts_with(&prefix))
+            .unwrap_or(false);
+        let matched_cmd = if matched_exe {
+            true
+        } else {
+            fs::read(pid_path.join("cmdline"))
+                .map(|b| String::from_utf8_lossy(&b).contains(&prefix))
+                .unwrap_or(false)
+        };
+        if matched_exe || matched_cmd {
+            pids.push(name_str.to_string());
         }
     }
-    false
+    pids
+}
+
+/// Pure-Rust /proc scan to check if any process is running from ~/Antigravity.
+pub fn is_antigravity_running(install_dir: &Path) -> bool {
+    !find_antigravity_pids(install_dir).is_empty()
+}
+
+/// Sends SIGTERM to all Antigravity processes and waits up to `timeout_secs` for clean exit.
+pub fn close_antigravity_gracefully(install_dir: &Path, timeout_secs: u64) -> Result<(), String> {
+    let pids = find_antigravity_pids(install_dir);
+    if pids.is_empty() {
+        return Ok(());
+    }
+    for pid in &pids {
+        let _ = Command::new("kill").args(["-TERM", pid]).output();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+    while std::time::Instant::now() < deadline {
+        if !is_antigravity_running(install_dir) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!(
+        "Antigravity did not close within {timeout_secs}s. Close it manually or use Force Reinstall."
+    ))
 }
 
 pub fn read_installed_version(install_dir: &Path) -> Option<String> {
@@ -335,13 +426,14 @@ pub struct ManagerRelease {
     pub tag: String,
     pub release_url: String,
     pub appimage_url: Option<String>,
+    pub checksum_url: Option<String>,
 }
 
 pub fn check_latest_manager_release() -> Option<ManagerRelease> {
     let client = Client::builder()
         .timeout(Duration::from_secs(6))
         .connect_timeout(Duration::from_secs(4))
-        .user_agent("antigravity-manager/0.2")
+        .user_agent("antigravity-manager/0.3")
         .build()
         .ok()?;
     let body = client
@@ -364,19 +456,77 @@ pub fn check_latest_manager_release() -> Option<ManagerRelease> {
             .and_then(|r| r.captures(&body))
             .and_then(|c| c.get(1))
             .map(|m| m.as_str().to_string());
+        let sum_re =
+            Regex::new(r#""browser_download_url"\s*:\s*"(https://[^"]+SHA256SUMS\.txt)""#).ok();
+        let checksum_url = sum_re
+            .and_then(|r| r.captures(&body))
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string());
         Some(ManagerRelease {
             tag: format!("v{latest}"),
             release_url,
             appimage_url,
+            checksum_url,
         })
     } else {
         None
     }
 }
 
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("Failed to open file for checksum: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading file for checksum: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn verify_appimage_checksum(
+    client: &Client,
+    checksum_url: &str,
+    file_path: &Path,
+) -> Result<(), String> {
+    let sums = client
+        .get(checksum_url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.text())
+        .map_err(|e| format!("Failed to download SHA256SUMS.txt: {e}"))?;
+
+    let expected = sums
+        .lines()
+        .find(|l| l.contains(".AppImage"))
+        .and_then(|l| l.split_whitespace().next())
+        .map(|s| s.to_lowercase())
+        .ok_or_else(|| "SHA256SUMS.txt did not contain an AppImage entry.".to_string())?;
+
+    let actual = sha256_file_hex(file_path)?;
+    if actual != expected {
+        return Err(format!(
+            "SHA-256 checksum mismatch! Expected {expected}, got {actual}."
+        ));
+    }
+    Ok(())
+}
+
 pub fn self_update_appimage<F>(
     paths: &Paths,
     download_url: &str,
+    checksum_url: Option<&str>,
     restart_other_tray: bool,
     cancel: Option<&AtomicBool>,
     mut on_event: F,
@@ -390,15 +540,21 @@ where
         .ok()
         .filter(|v| !v.is_empty())
         .ok_or_else(|| "Not running from an AppImage.".to_string())?;
-    let appimage_path = fs::canonicalize(&appimage_str).unwrap_or_else(|_| PathBuf::from(appimage_str));
+    let appimage_path =
+        fs::canonicalize(&appimage_str).unwrap_or_else(|_| PathBuf::from(appimage_str));
     let parent = appimage_path
         .parent()
         .ok_or_else(|| "Invalid AppImage path.".to_string())?;
 
-    let tmp_path = parent.join(format!(".antigravity-manager-update-{}.AppImage", std::process::id()));
+    let tmp_path = parent.join(format!(
+        ".antigravity-manager-update-{}.AppImage",
+        std::process::id()
+    ));
     let client = build_http_client()?;
 
-    on_event(ProgressEvent::Status("Downloading Antigravity Manager AppImage...".into()));
+    on_event(ProgressEvent::Status(
+        "Downloading Antigravity Manager AppImage...".into(),
+    ));
     on_event(ProgressEvent::Log(format!("Downloading: {download_url}")));
 
     match download_file(&client, download_url, &tmp_path, cancel, &mut on_event) {
@@ -411,6 +567,16 @@ where
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
         }
+    }
+
+    if let Some(sum_url) = checksum_url {
+        on_event(ProgressEvent::Status("Verifying SHA-256 checksum...".into()));
+        on_event(ProgressEvent::Log(format!("Verifying checksum: {sum_url}")));
+        if let Err(e) = verify_appimage_checksum(&client, sum_url, &tmp_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        on_event(ProgressEvent::Log("SHA-256 checksum verified ✓".into()));
     }
 
     let mut perms = fs::metadata(&tmp_path)
@@ -986,6 +1152,34 @@ pub fn check_for_update(paths: &Paths) -> CheckOutcome {
     CheckOutcome::UpdateAvailable(url)
 }
 
+fn check_free_disk_space(dir: &Path, min_bytes: u64) -> Result<(), String> {
+    let probe = if dir.exists() {
+        dir
+    } else {
+        dir.parent().unwrap_or_else(|| Path::new("/"))
+    };
+    let Ok(out) = Command::new("df").args(["-PB1"]).arg(probe).output() else {
+        return Ok(());
+    };
+    if !out.status.success() {
+        return Ok(());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if let Some(line) = stdout.lines().nth(1) {
+        if let Some(avail) = line.split_whitespace().nth(3).and_then(|s| s.parse::<u64>().ok()) {
+            if avail < min_bytes {
+                let avail_mb = avail as f64 / (1024.0 * 1024.0);
+                let need_gb = min_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                return Err(format!(
+                    "Not enough free disk space in {} ({avail_mb:.0} MB available; need at least {need_gb:.1} GB).",
+                    probe.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn install_or_update<F>(
     paths: &Paths,
     force: bool,
@@ -1018,6 +1212,12 @@ where
         Ok(a) => a,
         Err(e) => return InstallOutcome::Failed(e),
     };
+
+    const MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+    if let Err(e) = check_free_disk_space(&paths.home, MIN_FREE_BYTES) {
+        on_event(ProgressEvent::Log(format!("Error: {e}")));
+        return InstallOutcome::Failed(e);
+    }
 
     let tmp_dir = match unique_temp_dir("antigravity-install") {
         Ok(d) => d,
